@@ -80,7 +80,9 @@ def _red_and_visible(bgr: np.ndarray, x0: int, y0: int,
     rx0, rx1 = max(0, r.x - x0), max(0, min(w, r.x + r.w - x0))
     vis[ry0:ry1, rx0:rx1] = False
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    vis &= ~((hsv[..., 0] > 60) & (hsv[..., 0] < 100) & (hsv[..., 1] > 60))
+    from krilly.perception.wall_end import tape_mask
+
+    vis &= ~tape_mask(hsv)
     return red, vis
 
 

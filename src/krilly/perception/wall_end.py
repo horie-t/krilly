@@ -111,11 +111,27 @@ class EdgeConfig:
     white_pad_px: int = 30
 
 
-def _green_mask(bgr: np.ndarray) -> np.ndarray:
-    """機体に貼ったテープの色 (緑)。"""
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+#: 機体に貼ったテープの色 (青緑) の範囲。**明るさでは分けられない** (EV −2 ではテープも
+#: V 31〜72 と暗い)。黒い紙 (薄い灰色の方眼入り) の上では、暗い所の画素が H 88〜99 /
+#: S 68〜124 で旧来の範囲 (H 60〜100、S > 60) に入り、本物の壁の端の近くを「テープ」と
+#: みなして縁を捨てていた (2026-11-28、西の列の縁の補正が効かず (0,7) で +13〜+20 mm)。
+#: テープは H 69〜96 (中央 80〜88)、S 中央 108〜172。
+TAPE_H = (60, 92)
+TAPE_S_MIN = 80
+#: 帯の幅に対してテープの画素がこの割合以上ある行だけを「テープが横切っている」とみなす
+#: (横切る所はほぼ 1.0、床の誤判定はまばらで 1 行あたり最大 0.18)。
+TAPE_ROW_FRACTION = 0.25
+
+
+def tape_mask(hsv: np.ndarray) -> np.ndarray:
+    """機体に貼ったテープの色の画素 (``hsv`` は OpenCV の HSV)。"""
     h, s = hsv[..., 0], hsv[..., 1]
-    return (h > 60) & (h < 100) & (s > 60)
+    return (h > TAPE_H[0]) & (h < TAPE_H[1]) & (s > TAPE_S_MIN)
+
+
+def _green_mask(bgr: np.ndarray) -> np.ndarray:
+    """機体に貼ったテープの色 (:func:`tape_mask`)。"""
+    return tape_mask(cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV))
 
 
 def redness(bgr: np.ndarray) -> np.ndarray:
@@ -193,7 +209,7 @@ def find_band_edges(
         p = straight(red_w)
         mask_frac = straight(mask_w)        # 帯の幅に対する赤のマスクの割合
         present = mask_frac > cfg.min_plateau
-        occ = straight(green_w) > 0.05
+        occ = straight(green_w) > TAPE_ROW_FRACTION
         white_frac = straight(white_w)
         length = len(p)
         if int(present.sum()) < cfg.side_px:
