@@ -100,6 +100,10 @@ class Explorer:
     known: set[tuple[int, int]] = field(default_factory=set)
     #: セル -> 観測で確定した辺の集合 (:attr:`known` の内訳)。
     observed: dict[tuple[int, int], set[Direction]] = field(default_factory=dict)
+    #: 全面探索 (#217): ゴールではなく、**4 壁がまだ観測されていないセル**へ向かう。
+    #: 楽観的に見ても (未観測の壁は無いとみなしても) そのようなセルへ届かなくなったら
+    #: 終わり (:attr:`at_goal` が真になる)。届かないセル (壁で囲まれた所) は確定しない。
+    explore_all: bool = False
 
     def __post_init__(self) -> None:
         self.visited.add(self.cell)
@@ -196,10 +200,24 @@ class Explorer:
     # -- 計画 ---------------------------------------------------------------
     @property
     def at_goal(self) -> bool:
+        """行き先に着いたか。全面探索では「確定していないセルへもう届かない」こと。"""
+        if self.explore_all:
+            dist = self.distances()
+            return dist[self.cell[0]][self.cell[1]] >= UNREACHABLE
         return self.maze.is_goal(*self.cell)
 
+    def unknown_cells(self) -> list[tuple[int, int]]:
+        """4 壁がまだ観測されていないセル (全面探索の行き先)。"""
+        n = self.maze.size
+        return [(x, y) for x in range(n) for y in range(n) if (x, y) not in self.known]
+
     def distances(self) -> list[list[int]]:
-        """現在の壁情報での flood-fill 距離 (未探索は通行可と楽観視)。"""
+        """現在の壁情報での flood-fill 距離 (未探索は通行可と楽観視)。
+
+        行き先は、ふだんはゴール、全面探索 (:attr:`explore_all`) では確定していないセル。
+        """
+        if self.explore_all:
+            return flood_fill(self.maze, self.unknown_cells())
         return flood_fill(self.maze)
 
     def plan(self) -> Step | None:
@@ -248,7 +266,7 @@ class Explorer:
         while len(steps) < max_cells:
             cell = steps[-1].to_cell
             visited.add(cell)
-            if not self.is_known(cell) or self.maze.is_goal(*cell):
+            if not self.is_known(cell) or (self.maze.is_goal(*cell) and not self.explore_all):
                 break
             try:
                 nxt = self._plan_from(cell, steps[-1].direction, visited)
