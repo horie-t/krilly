@@ -1,0 +1,119 @@
+"""俯瞰の撮影実験の解析 (#192、``perception.overview``) のテスト: 合成画像で確かめる。"""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+import pytest
+
+from krilly.perception.overview import (
+    WALL_TOP_Z_MM,
+    CameraModel,
+    edge_geometry,
+    maze_edges,
+    refine_pose,
+    score_edges,
+)
+from krilly.sim.generate import random_maze
+
+SIZE = (2304, 1296)          # 全画素の半分 (テストを速くする)
+
+
+def camera(**kw) -> CameraModel:
+    base = dict(model="imx708", size=SIZE, pos_cells=(-0.6, -0.6), height_m=0.38,
+                azimuth_deg=45.0, pitch_deg=12.0, scale=0.5)
+    base.update(kw)
+    return CameraModel.nominal(**base)
+
+
+def render(maze, cam: CameraModel) -> np.ndarray:
+    """壁の上面 (幅 12 mm、柱を含む) を赤で、床を暗い灰色で描く。"""
+    img = np.full((SIZE[1], SIZE[0], 3), 25, np.uint8)
+    polys = []
+    for e in maze_edges(maze):
+        if not e.present:
+            continue
+        mx, my = e.midpoint()
+        ax, ay = e.along()
+        nx, ny = -ay, ax
+        corners = np.array([[mx + s * ax * 96 + t * nx * 6, my + s * ay * 96 + t * ny * 6,
+                             WALL_TOP_Z_MM] for s, t in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+        uv, front = cam.project(corners)
+        if front.all():
+            polys.append(np.round(uv * 16).astype(np.int32))
+    cv2.fillPoly(img, polys, (40, 40, 200), lineType=cv2.LINE_AA, shift=4)
+    return cv2.GaussianBlur(img, (0, 0), 0.7)
+
+
+@pytest.fixture(scope="module")
+def scene():
+    maze = random_maze(8, 5)
+    truth_cam = camera()
+    return maze, truth_cam, render(maze, truth_cam)
+
+
+def test_projection_puts_the_far_corner_in_view(scene):
+    maze, cam, _ = scene
+    far = [e for e in maze_edges(maze) if e.cell == (7, 7) and e.direction.name == "N"][0]
+    g = edge_geometry(cam, far)
+    assert 1.9 < g["dist_m"] < 2.2 and g["length_px"] > 10
+
+
+def test_scores_separate_walls_from_open_edges_with_the_true_pose(scene):
+    maze, cam, img = scene
+    rows = score_edges(img, cam, maze_edges(maze))
+    pres = [r["score"] for r in rows if r["present"]]
+    absn = [r["score"] for r in rows if not r["present"]]
+    assert len(rows) > 100
+    assert min(pres) > 3 * max(absn)
+
+
+def test_refine_pose_recovers_a_wrong_start(scene):
+    maze, truth_cam, img = scene
+    start = truth_cam.with_offsets(np.array([15.0, -10.0, 12.0, 1.0, -0.6, 0.5]))
+    edges = maze_edges(maze)
+    rows0 = score_edges(img, start, edges)
+    fitted, info = refine_pose(img, start, edges, near_m=1.2)
+    assert info["contrast_after"] > info["contrast_before"]
+    assert abs(fitted.pitch_deg - truth_cam.pitch_deg) < 0.15
+    assert abs(fitted.azimuth_deg - truth_cam.azimuth_deg) < 0.3
+    rows = score_edges(img, fitted, edges)
+    pres = [r["score"] for r in rows if r["present"]]
+    absn = [r["score"] for r in rows if not r["present"]]
+    assert min(pres) > 2 * max(absn)
+    # ずれたままだと遠くで取り違える (合わせ直しが必須であることの確かめ)
+    p0 = [r["score"] for r in rows0 if r["present"]]
+    half = 0.5 * float(np.median(pres))
+    assert sum(s < half for s in p0) >= 5          # 壁を見落とす
+    assert sum(s < half for s in pres) == 0
+
+
+def test_overview_report_end_to_end(tmp_path, capsys):
+    """撮影の記録 (JSON + PNG) と保存した正解の迷路から、誤り 0 本と出る。"""
+    import json
+
+    from krilly.hal.still_camera import StillShot
+    from krilly.solver.maze_file import save_maze
+    from scripts.overview_report import main
+    from scripts.overview_shot import save_shot
+
+    full = (4608, 2592)
+    maze = random_maze(8, 7)
+    cam = CameraModel.nominal("imx708", full, (-0.6, -0.6), 0.38, 45.0, 12.0)
+    global SIZE
+    old, SIZE = SIZE, full
+    try:
+        img = render(maze, cam)
+    finally:
+        SIZE = old
+    settings = {"height_m": 0.38, "pitch_deg": 12.4, "azimuth_deg": 44.5, "pos": (-0.6, -0.6),
+                "ev": 0.0, "lens_dioptre": 0.5, "floor": "black", "note": ""}
+    save_shot(tmp_path / "s", 0, StillShot(bgr=img, metadata={}, model="imx708"), settings, 1)
+    save_maze(tmp_path / "truth.txt", maze, {})          # 確定した辺の記録なし扱いを避けて空 -> 外周だけ
+    (tmp_path / "truth.txt.json").unlink()               # 記録なし = 全部確定とみなす
+    assert main([str(tmp_path / "s_000.json"), "--truth", str(tmp_path / "truth.txt"),
+                 "--downscale", "2", "--near", "1.2", "--out-dir", str(tmp_path / "out")]) == 0
+    text = capsys.readouterr().out
+    assert "のうち誤り 0 本" in text
+    assert (tmp_path / "out" / "s_000_d2.0_overlay.jpg").exists()
+    assert json.loads((tmp_path / "s_000.json").read_text())["pitch_deg"] == 12.4

@@ -186,6 +186,7 @@ The measured findings, their numbers and the reasoning behind each design decisi
 | [hardware-sessions](docs/claude/hardware-sessions.md) | 5×5・8×8 の通し走行、試走会 (2026-09-26) と本番 (2026-09-27) で何が起き、何を学んだか。 |
 | [hardware-cad](docs/claude/hardware-cad.md) | 機体の 3D モデル (`hardware/cad/`): 読むべきテキストの要約、作り直し方とコンソール版 FreeCAD の罠、各段の高さ、余裕の小さいすき間、未解決 (#173)、データの扱い。 |
 | [in-motion-camera](docs/claude/in-motion-camera.md) | 走行中のカメラ測定 (M7): `--frame-log` の道具、fps と遅れ、機体の揺れ、加減速の傾き、露光中のブレと速度の上限。止まらない走行 (#185〜#190) を触る前に読む。 |
+| [overview-camera](docs/claude/overview-camera.md) | 俯瞰カメラ (M7 の (1)、#192〜#198): 撮影 `overview_shot` と解析 `overview_report`、撮影条件の決め方、先行例 mm-7、カメラの選択。#192〜 を触る前に読む。 |
 
 When a session produces a new finding, add it to the matching page (or create a new page and add a row here) — **do not grow CLAUDE.md itself**; it stays an overview + index so that it fits the context limit. Keep the existing style: a bold one-line claim, then the measurement with its conditions (speed, floor, sign convention, issue number).
 
