@@ -386,6 +386,20 @@ class RunManager:
         """現在地 -> スタートの復帰経路。"""
         return self._route(cell, [self.explorer.maze.start], facing)
 
+    def replan(self, cell: tuple[int, int], facing: Direction) -> list[Leg] | None:
+        """走っている途中のセルから、今の段階の行き先までの経路を引き直す (#188)。
+
+        前方の見張りで止めて地図に壁を足した後に使う。復帰中ならスタートへ、最速走行中
+        ならゴールへ。**走行回数も時間の判定も変えない** — 同じ走行の続き。行き先へ
+        繋がっていなければ None (呼び出し側は走行をやめる)。探索中は ``Explorer`` が
+        自分で引き直すので、ここは呼ばない。
+        """
+        if self.phase is RunPhase.RETURN_HOME:
+            return self.return_legs(cell, facing)
+        if self.phase is RunPhase.SPEED:
+            return self._route(cell, self.explorer.maze.goal_cells(), facing)
+        raise RuntimeError(f"replan は復帰中・最速走行中のみ (現在 {self.phase})")
+
     # -- イベント ---------------------------------------------------------------
     def start_search(self, now: float) -> None:
         """探索ラン (1 走目) の出発。WAIT 以外から呼ぶのは誤り。"""

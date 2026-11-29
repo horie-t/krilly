@@ -28,6 +28,7 @@ from krilly.app.snapshot import save_snapshot
 from krilly.app.run_manager import RunManager, RunPhase
 from krilly.config import load_maze_config
 from krilly.app.motion_fusion import add_fusion_args, motion_fusion_from_args
+from krilly.app.blocked import blocked_edge, cell_of, cells_to_edge
 from krilly.hal.camera import add_camera_args, camera_kwargs
 from krilly.hal.gyro_sampler import GyroSampler
 from krilly.hal.imu import Bno055Imu
@@ -68,6 +69,7 @@ from krilly.perception.lattice import lattice_offset, offset_to_shift_px
 from krilly.perception.survey import FrameRecord, label_run, write_rows
 from krilly.perception.wall_detect import (
     BODY_DIRS,
+    body_edge_for,
     body_walls_to_maze,
     WallDetector,
     add_wall_args,
@@ -156,6 +158,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--chain-legs", type=int, default=2,
                    help="最速・復帰で止まらずに繋ぐ区間の本数の上限 (#80、既定 2)。"
                         "1 = 区間ごとに停止 (従来)。繋ぐと位置補正の間隔も伸びる")
+    p.add_argument("--max-replans", type=int, default=2, metavar="回",
+                   help="--ahead-check が走行中に境目の壁を見て止めたあと、その手前のセルで止まって"
+                        "読み直し、地図を直して経路を引き直す回数の上限 (#188、既定 2)。"
+                        "0 = 引き直さずに走行をやめる (従来)")
     p.add_argument("--no-neighbors", action="store_true",
                    help="左右の隣セルを読まない (#89 を切る。1 セルずつ止まって進む)")
     p.add_argument("--pass-cells", type=int, default=None,
@@ -287,6 +293,8 @@ def _main() -> int:
         recovered = [0]                 # 姿勢を作り直した回数 (#113)
         heading_anchored = [False]      # 方位補正が 1 回でも通ったか (以降はガードを狭める、#152)
         recovered_cell: list = [None]   # 回復でセルが訂正されたら入る
+        blocked_alarm: list = [None]    # 前方の見張りで止めた警報 (#188)
+        replans = [0]                   # 止めた後に経路を引き直した回数 (#188)
 
         # 最初の駆動指令でロータが谷へスナップし車体が最大 0.5° 跳ねる。
         # カメラで壁・位置を測る前に済ませておく (VelocityDriver.energize 参照)。
@@ -367,6 +375,7 @@ def _main() -> int:
                               "推定のずれか地図の誤り、止める (#188)",
                               label, a.distance_m * 1000, a.fraction)
                     motion.abort()
+                    blocked_alarm[0] = a
                     stopped = "blocked"
                     break
                 rate = gyro_rate()
@@ -523,9 +532,11 @@ def _main() -> int:
             if residual <= args.max_heading_residual and not stopped:
                 return True
             if stopped == "blocked":
-                # 当たる前に止めた。回復 (#113) は接触を前提にしているので使わない
+                # 当たる前に止めた。回復 (#113) は接触を前提にしているので使わない。
+                # 呼び出し側が blocked_alarm を見て、手前で読み直して引き直す (handle_blocked)
                 snapshot("blocked")
-                log.error("進行中止 (前方の境目に壁、#188)。")
+                if args.max_replans <= 0:
+                    log.error("進行中止 (前方の境目に壁、#188)。")
                 return False
             if stopped == "contact":
                 log.error("動作を途中で止めた (動作中の最大の回転 %.2f°)。壁との接触の疑い。",
@@ -546,6 +557,78 @@ def _main() -> int:
                 return False
             recovered_cell[0] = here      # 呼び出し側が ±1 の訂正を受け取る
             return True
+
+        def come_to_rest(limit_s: float = 2.0) -> None:
+            """ランプで減速しきるまで回す。``abort`` は目標を 0 にするだけなので、
+            その後で止まらずに撮ったり次の動作を始めたりすると、まだ動いている。"""
+            t_end = time.monotonic() + limit_s
+            last = time.monotonic()
+            while time.monotonic() < t_end:
+                if max(abs(v) for v in motion.driver.current_velocity) < 1e-4:
+                    return
+                time.sleep(args.dt)
+                now = time.monotonic(); dt = now - last; last = now
+                motion.update(dt, gyro_rate=gyro_rate())
+
+        def handle_blocked(facing: Direction) -> tuple[int, int] | None:
+            """前方の見張りで止めた後 (#188): 境目の手前のセルで止まって読み直し、地図を直す。
+
+            戻り値は止まったセル (呼び出し側がそこから引き直す)。続けられなければ None。
+
+            - 境目を越えない向きに、手前のセルの中央まで進む (止まった所が手前のセルなら
+              その中央へ戻る)。そこでは壁の帯が自セルの辺として、止まった状態で読める。
+            - **壁があれば地図に足す** — 見落とした壁は衝突、余計な壁は回り道。読みには
+              壁の判定のしきい値 (低い方) を使う。止まって読んでも無ければ走行中の誤検出と
+              して記録する (地図は変えない。同じ所でまた止まれば上限で走行をやめる)。
+            """
+            a = blocked_alarm[0]
+            blocked_alarm[0] = None
+            if a is None:
+                log.error("進行中止: 前方の見張りで止めたが、警報が残っていない。")
+                return None
+            if replans[0] >= args.max_replans:
+                log.error("進行中止: 前方の境目の壁で引き直すのは 1 セッション %d 回まで (#188)。",
+                          args.max_replans)
+                return None
+            replans[0] += 1
+            come_to_rest()
+            pitch = maze_cfg.cell_pitch_m
+            edge_cell, d = blocked_edge(a.point, a.heading_rad, pitch)
+            x, y, _ = est.pose
+            here = cell_of(x, y, pitch)
+            n = cells_to_edge(here, edge_cell, d)
+            log.warning("前方の境目に壁 (#188、%d/%d 回目): %s の %s 側 (見えたのは %.0f mm 先、"
+                        "赤の割合 %.2f)。いま %s に居るので、%s セル進んで止まって読み直す。",
+                        replans[0], args.max_replans, edge_cell, d.name, a.distance_m * 1000,
+                        a.fraction, here, "-" if n is None else n)
+            if n is None or not maze.in_bounds(*edge_cell):
+                log.error("進行中止: 止まった所 %s から境目の手前 %s へ、境目を越えずに行けない "
+                          "(推定が大きく狂っている)。", here, edge_cell)
+                return None
+            cx, cy = cell_center(here, pitch)
+            motion.set_reference(x=cx, y=cy, phi=heading_rad(facing))
+            motion.start_move_cells(n, quarter_turns(facing, d))
+            recovered_cell[0] = None
+            if not move_was_clean(f"境目の手前 {edge_cell} へ {n} セル",
+                                  timeout=min(args.timeout, motion_timeout_s(max(n, 1)))):
+                blocked_alarm[0] = None
+                log.error("進行中止: 境目の手前へ進む動作が正常に終わらなかった。")
+                return None
+            frame = capture()
+            measured = detector.measure(frame)
+            slot = body_edge_for(d, facing)
+            fraction = measured[slot][0]
+            threshold = detector.cfg.threshold_for(slot)
+            correct_at(edge_cell, facing, frame=frame, measured=measured)
+            if fraction >= threshold:
+                maze.set_wall(*edge_cell, d, True)
+                log.warning("  止まって読んでも壁 (%s 辺、赤の割合 %.2f >= %.2f): 地図の %s の %s "
+                            "側に壁を足して経路を引き直す。", slot, fraction, threshold,
+                            edge_cell, d.name)
+            else:
+                log.warning("  止まって読むと壁なし (%s 辺、赤の割合 %.2f < %.2f): 走行中の誤検出と"
+                            "みなす。地図は変えずに引き直す。", slot, fraction, threshold)
+            return edge_cell
 
         def recover_pose(cell: tuple[int, int], travel: Direction,
                          residual_rad: float) -> tuple[int, int] | None:
@@ -715,7 +798,16 @@ def _main() -> int:
                 if not move_was_clean(f"{direction.name}へ{cells}セル",
                                       timeout=min(args.timeout, motion_timeout_s(cells)),
                                       cell=steps[-1].to_cell, travel=direction):
-                    return None
+                    if blocked_alarm[0] is None or args.max_replans <= 0:
+                        return None
+                    # 前方の境目に壁 (#188): 手前で止まって読み直し、そこから探索を続ける
+                    # (ループの先頭でそのセルの壁を観測し、Explorer が引き直す)
+                    here = handle_blocked(facing)
+                    if here is None:
+                        return None
+                    explorer.relocate(here)
+                    stops += 1
+                    continue
                 stops += 1
                 for step in steps:
                     explorer.advance(step)
@@ -746,6 +838,31 @@ def _main() -> int:
         def execute_legs(
             legs: list[Leg], cell: tuple[int, int], facing: Direction, label: str
         ) -> tuple[tuple[int, int], Direction] | None:
+            while True:
+                result = run_legs(legs, cell, facing, label)
+                if result is None:
+                    return None
+                if isinstance(result, tuple):
+                    cell = result[0]
+                    break
+                # 前方の境目に壁で止めた (#188)。result = [止まったセル]
+                cell = result[0]
+                legs = manager.replan(cell, facing)
+                if legs is None:
+                    log.error("進行中止: 足した壁で行き先へ繋がらなくなった (観測済みのセルだけ"
+                              "では経路が無い)。")
+                    return None
+                if not legs:
+                    break                       # もう行き先に居る
+                label = "引き直した経路"
+            correct_at(cell, facing)
+            return (cell, facing)
+
+        def run_legs(
+            legs: list[Leg], cell: tuple[int, int], facing: Direction, label: str
+        ) -> tuple[tuple[int, int], Direction] | list | None:
+            """Leg 列を走る。完走なら (セル, 向き)、前方の見張りで止めて手前で読み直したら
+            [止まったセル] (呼び出し側が引き直す)、続けられなければ None。"""
             log.info("%s: %s", label, describe_legs(legs))
             chunks = leg_chunks(legs, cell)
             for stop, axis in ([] if args.turn_in_place else manager.forced_stops):
@@ -783,11 +900,13 @@ def _main() -> int:
                         "->".join(f"{leg.direction.name}へ{leg.cells}" for leg in chunk),
                         timeout=motion_timeout_s(cells, corners=len(chunk) - 1), kind=kind,
                         cell=dest, travel=chunk[-1].direction):
-                    return None
+                    if blocked_alarm[0] is None or args.max_replans <= 0:
+                        return None
+                    here = handle_blocked(facing)
+                    return None if here is None else [here]
                 if len(chunk) > 1:
                     log.info("  止まらずに曲がった回数 %d", motion.corners)
                 cell = recovered_cell[0] or dest
-            correct_at(cell, facing)
             return (cell, facing)
 
         # -- 状態機械を回す -----------------------------------------------------

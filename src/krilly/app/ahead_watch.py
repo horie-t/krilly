@@ -53,6 +53,10 @@ class AheadAlarm:
     distance_m: float     # 撮影時点で機体から境目まで
     fraction: float       # 境目の位置の赤の割合
     frames: int           # 続けて見えたフレーム数
+    #: 境目の位置 (世界座標 [m]、通り道の上) と、進んでいた向き [rad]。止めた後に
+    #: どの辺に壁を足し、どのセルで確かめるかを決めるのに使う (``app.blocked``)。
+    point: tuple[float, float] = (0.0, 0.0)
+    heading_rad: float = 0.0
 
 
 class AheadWatch:
@@ -106,7 +110,8 @@ class AheadWatch:
             if frac >= cfg.threshold:
                 self._streak[key] = self._streak.get(key, 0) + 1
                 if self._streak[key] >= cfg.min_frames and result is None:
-                    result = AheadAlarm(b, frac, self._streak[key])
+                    result = AheadAlarm(b, frac, self._streak[key],
+                                        point=(x + b * ux, y + b * uy), heading_rad=ang)
             else:
                 self._streak[key] = 0
         for key in list(self._streak):
