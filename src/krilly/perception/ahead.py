@@ -9,7 +9,7 @@
 地図と照らし合わせるまでもなく異常 (推定のずれか地図の誤り)。行き先のセルの向こう
 側の境目は正当に壁がありうるので、呼び出し側が対象から外す。
 
-画面の中央には**機体自身**が写っている (``axis_yaw.CALIBRATED_ROBOT_RECT``)。境目の
+画面の中央には**機体自身**が写っている (:data:`AHEAD_ROBOT_RECT`)。境目の
 帯は「セルの内側」(左右の帯の間、または前後の帯の間) で測り、機体とテープ (緑) の
 画素は数えない。前進なら機体から約 70 mm より遠い境目しか見えない — 0.30 m/s で止まる
 のに 75 mm、遅れの分 (約 70 ms) が 21 mm なので、境目が約 200 mm 先に見え始めてから
@@ -27,7 +27,6 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from krilly.perception.axis_yaw import CALIBRATED_ROBOT_RECT
 from krilly.perception.red_wall import RedDetectorConfig, red_mask
 from krilly.perception.wall_detect import (
     BACK,
@@ -38,7 +37,19 @@ from krilly.perception.wall_detect import (
     LEFT,
     RIGHT,
     CameraGeometry,
+    Roi,
 )
+
+
+#: 前方の見張りで数えない機体の範囲 (960x720 の画素)。**``axis_yaw.CALIBRATED_ROBOT_RECT``
+#: (x 350〜635 / y 255〜600) を使い回さない**: あれは線分の検出から機体まわりを広めに
+#: 除くためのもので、下側が実物より 110 px (約 65 mm) 広く、後ろ向きに動くときに
+#: 機体から 140 mm より近い境目が見えなかった (南へ 1 セルの動作で確かめた回数 0)。
+#: 保存画像 (2026-11-28、黒い紙の迷路) で写っている機体は x 377〜585 / y 257〜490
+#: (下端の黒い縁を含む)。そこから 5〜15 px の余裕を取った。機体の中心からの距離に直すと
+#: 前 72 / 後ろ 80 / 左右 68〜69 mm で、後ろの縁は ``AheadWatchConfig.min_distance_m``
+#: (80 mm) と同じ。旧い範囲は ``axis_yaw.CALIBRATED_ROBOT_RECT``。
+AHEAD_ROBOT_RECT = Roi(365, 250, 230, 255)
 
 
 @dataclass(frozen=True)
@@ -52,6 +63,8 @@ class AheadConfig:
     window_px: int = 30
     #: 見えている画素がこの割合に満たない行 (列) は判定に使わない (機体に隠れている)。
     min_visible: float = 0.25
+    #: 数えない機体の範囲。
+    robot_rect: Roi = AHEAD_ROBOT_RECT
 
 
 @dataclass
@@ -75,7 +88,7 @@ def _red_and_visible(bgr: np.ndarray, x0: int, y0: int,
     h, w = bgr.shape[:2]
     red = red_mask(bgr, cfg.red) > 0
     vis = np.ones((h, w), dtype=bool)
-    r = CALIBRATED_ROBOT_RECT
+    r = cfg.robot_rect
     ry0, ry1 = max(0, r.y - y0), max(0, min(h, r.y + r.h - y0))
     rx0, rx1 = max(0, r.x - x0), max(0, min(w, r.x + r.w - x0))
     vis[ry0:ry1, rx0:rx1] = False
