@@ -135,3 +135,17 @@ def test_replan_is_not_for_the_search():
     m.start_search(0.0)
     with pytest.raises(RuntimeError):
         m.replan((0, 0), Direction.N)
+
+
+def test_plan_approach_combines_edge_and_distance():
+    from krilly.app.blocked import plan_approach
+
+    # 北へ (0,1) から走っていて (0,2) の手前 30 mm に居るとき、(0,3)/(0,4) の境目に壁
+    a = plan_approach((0.0, 3.5 * P), math.pi / 2, (0.003, 1.5 * P + 0.06), P, size=8)
+    assert (a.here, a.edge_cell, a.direction, a.cells) == ((0, 2), (0, 3), Direction.N, 1)
+    assert "1 セル進んで" in a.describe()
+    # 迷路の外 (手前のセルが外) は行けない
+    b = plan_approach((-0.5 * P, 0.0), math.pi, (0.0, 0.0), P, size=8)
+    assert b.edge_cell == (0, 0) and b.cells == 0
+    c = plan_approach((8.5 * P, 0.0), 0.0, (7 * P, 0.0), P, size=8)
+    assert c.edge_cell == (8, 0) and c.cells is None

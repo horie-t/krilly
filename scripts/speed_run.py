@@ -28,7 +28,7 @@ from krilly.app.snapshot import save_snapshot
 from krilly.app.run_manager import RunManager, RunPhase
 from krilly.config import load_maze_config
 from krilly.app.motion_fusion import add_fusion_args, motion_fusion_from_args
-from krilly.app.blocked import blocked_edge, cell_of, cells_to_edge
+from krilly.app.blocked import plan_approach
 from krilly.hal.camera import add_camera_args, camera_kwargs
 from krilly.hal.gyro_sampler import GyroSampler
 from krilly.hal.imu import Bno055Imu
@@ -593,15 +593,12 @@ def _main() -> int:
             replans[0] += 1
             come_to_rest()
             pitch = maze_cfg.cell_pitch_m
-            edge_cell, d = blocked_edge(a.point, a.heading_rad, pitch)
-            x, y, _ = est.pose
-            here = cell_of(x, y, pitch)
-            n = cells_to_edge(here, edge_cell, d)
-            log.warning("前方の境目に壁 (#188、%d/%d 回目): %s の %s 側 (見えたのは %.0f mm 先、"
-                        "赤の割合 %.2f)。いま %s に居るので、%s セル進んで止まって読み直す。",
-                        replans[0], args.max_replans, edge_cell, d.name, a.distance_m * 1000,
-                        a.fraction, here, "-" if n is None else n)
-            if n is None or not maze.in_bounds(*edge_cell):
+            plan = plan_approach(a.point, a.heading_rad, est.pose[:2], pitch, size=maze.size)
+            here, edge_cell, d, n = plan.here, plan.edge_cell, plan.direction, plan.cells
+            log.warning("前方の境目に壁 (#188、%d/%d 回目、見えたのは %.0f mm 先・赤の割合 %.2f): %s",
+                        replans[0], args.max_replans, a.distance_m * 1000, a.fraction,
+                        plan.describe())
+            if n is None:
                 log.error("進行中止: 止まった所 %s から境目の手前 %s へ、境目を越えずに行けない "
                           "(推定が大きく狂っている)。", here, edge_cell)
                 return None
