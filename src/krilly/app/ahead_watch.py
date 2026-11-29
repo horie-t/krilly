@@ -98,7 +98,7 @@ class AheadWatch:
             b = (j + 0.5) * p - along
             if b < cfg.min_distance_m or b >= last:
                 continue
-            frac = boundary_fraction(prof, axis_k, b, cfg.profile)
+            frac = boundary_fraction(prof, axis_k, b, cfg.profile, lane_m=lane)
             if frac is None:
                 continue
             self.checked += 1

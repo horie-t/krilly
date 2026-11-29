@@ -65,84 +65,159 @@ class AheadConfig:
     min_visible: float = 0.25
     #: 数えない機体の範囲。
     robot_rect: Roi = AHEAD_ROBOT_RECT
+    #: 横に数える範囲を塊に分ける幅 [px] (横ずれに合わせて範囲を動かす単位、約 5 mm)。
+    block_px: int = 8
+    #: 横ずれに合わせて範囲を動かせる量 [mm]。``AheadWatchConfig.max_lane_offset_m``
+    #: (40 mm) を超えている間は見ないので、それより少し広く数えておく。
+    max_shift_mm: float = 45.0
 
 
 @dataclass
 class AheadProfiles:
     """1 枚から作る、帯に沿った赤の画素と見えている画素の数。
 
-    ``rows_*`` は画像の行ごと (前後に進むときの境目は横向きの線 = 行)、``cols_*`` は列ごと
-    (左右に進むときの境目は縦向きの線 = 列)。
+    前後に進むときの境目は横向きの線 (画像の行)、左右に進むときは縦向きの線 (列)。
+    **横方向は ``block_px`` ごとの塊に分けて数えておく** — 機体が通り道から横にずれて
+    いると、通り道の上の境目は画像の上でもずれて写るので、数える範囲をそのぶん
+    動かす (:func:`boundary_fraction` の ``lane_m``)。固定の範囲で数えると、角の直後に
+    横にずれている間、**隣のセルの壁 (正しく在る壁) の端が範囲に入った** (後ろ向きで
+    最大 0.33、2026-11-29 の再生)。
+
+    - ``rows_red`` / ``rows_vis``: (行, 塊) — 前後に進むとき。塊 ``i`` は列
+      ``rows_x0 + i * block_px`` から ``block_px`` 列。
+    - ``cols_red`` / ``cols_vis``: (塊, 列) — 左右に進むとき。塊 ``i`` は行
+      ``cols_y0 + i * block_px`` から。
+    - ``rows_base`` / ``cols_base``: 横ずれ 0 のときに数える範囲 [始め, 終わり) (画素)。
     """
 
     rows_red: np.ndarray
     rows_vis: np.ndarray
+    rows_x0: int
+    rows_base: tuple[int, int]
     cols_red: np.ndarray
     cols_vis: np.ndarray
+    cols_y0: int
+    cols_base: tuple[int, int]
+    block_px: int
 
 
 def _red_and_visible(bgr: np.ndarray, x0: int, y0: int,
                      cfg: AheadConfig) -> tuple[np.ndarray, np.ndarray]:
     """切り出した ``bgr`` (元の画像の (x0, y0) から) の赤のマスクと、数えてよい画素
-    (機体とテープを除く)。全画面で計算すると 1 枚 9.7 ms かかったので、使う帯だけ。"""
+    (機体とテープを除く)。どちらも uint8 (0/1)。"""
     h, w = bgr.shape[:2]
-    red = red_mask(bgr, cfg.red) > 0
-    vis = np.ones((h, w), dtype=bool)
+    red = (red_mask(bgr, cfg.red) > 0).view(np.uint8)
+    # テープ (``wall_end.tape_mask`` と同じ範囲: H は両端を含まず、S は下限を含まない)。
+    # numpy の比較より inRange の方が速い (全画面で 3.1 -> 約 0.3 ms、Pi 5)
+    from krilly.perception.wall_end import TAPE_H, TAPE_S_MIN
+
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    tape = cv2.inRange(hsv, np.array([TAPE_H[0] + 1, TAPE_S_MIN + 1, 0], np.uint8),
+                       np.array([TAPE_H[1] - 1, 255, 255], np.uint8))
+    vis = (tape == 0).view(np.uint8)
     r = cfg.robot_rect
     ry0, ry1 = max(0, r.y - y0), max(0, min(h, r.y + r.h - y0))
     rx0, rx1 = max(0, r.x - x0), max(0, min(w, r.x + r.w - x0))
-    vis[ry0:ry1, rx0:rx1] = False
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    from krilly.perception.wall_end import tape_mask
-
-    vis &= ~tape_mask(hsv)
+    vis[ry0:ry1, rx0:rx1] = 0
     return red, vis
+
+
+def _block_sum(m: np.ndarray, bp: int, axis: int) -> np.ndarray:
+    """0/1 の画像を ``axis`` の向きに ``bp`` 画素ずつ足す (resize の面積平均 × bp、整数で正確)。"""
+    f = m.astype(np.float32)
+    h, w = f.shape
+    size = (w // bp, h) if axis == 1 else (w, h // bp)
+    return np.rint(cv2.resize(f, size, interpolation=cv2.INTER_AREA) * bp).astype(np.float32)
+
+
+def _span(lo: int, hi: int, margin: int, block: int, limit: int) -> tuple[int, int]:
+    """[lo, hi) を左右に ``margin`` 広げ、塊の幅の倍数にそろえて [0, limit) に収める。"""
+    a = max(0, lo - margin)
+    b = min(limit, hi + margin)
+    b = a + (b - a) // block * block
+    return a, b
 
 
 def ahead_profiles(bgr: np.ndarray, shifts_px: dict[str, int] | None = None,
                    config: AheadConfig | None = None) -> AheadProfiles:
     """1 枚から、セルの内側の行ごと・列ごとの赤の画素と見えている画素の数を作る。
 
-    ``shifts_px`` は :meth:`WallDetector.measure` の帯のずれ (横ずれで帯が動いた量)。
+    ``shifts_px`` は帯のずれ (旧い使い方)。横ずれは :func:`boundary_fraction` の
+    ``lane_m`` で扱うので、ふつうは渡さない (両方使うと二重にずらす)。
     """
     cfg = config or AheadConfig()
     sh = shifts_px or {}
     h, w = bgr.shape[:2]
-    # セルの内側: 左右の帯の内側の縁の間 (列)、前後の帯の内側の縁の間 (行)
+    bp = cfg.block_px
+    # 横ずれ 0 のときのセルの内側: 左右の帯の内側の縁の間 (列)、前後の帯の内側の縁の間 (行)
     c0 = max(0, CALIBRATED_BANDS[LEFT][1] + sh.get(LEFT, 0) + cfg.inset_px)
     c1 = min(w, CALIBRATED_BANDS[RIGHT][0] + sh.get(RIGHT, 0) - cfg.inset_px)
     r0 = max(0, CALIBRATED_BANDS[FRONT][1] + sh.get(FRONT, 0) + cfg.inset_px)
     r1 = min(h, CALIBRATED_BANDS[BACK][0] + sh.get(BACK, 0) - cfg.inset_px)
-    red_c, vis_c = _red_and_visible(bgr[:, c0:c1], c0, 0, cfg)     # 前後に進むとき (行)
-    red_r, vis_r = _red_and_visible(bgr[r0:r1, :], 0, r0, cfg)     # 左右に進むとき (列)
-    return AheadProfiles(
-        rows_red=(red_c & vis_c).sum(axis=1).astype(np.float32),
-        rows_vis=vis_c.sum(axis=1).astype(np.float32),
-        cols_red=(red_r & vis_r).sum(axis=0).astype(np.float32),
-        cols_vis=vis_r.sum(axis=0).astype(np.float32),
-    )
+    # 横ずれのぶん動かせるように、両側に余分に数えておく
+    margin = int(np.ceil(cfg.max_shift_mm * max(CALIBRATED_GEOMETRY.px_per_mm_x,
+                                                CALIBRATED_GEOMETRY.px_per_mm_y)))
+    xa, xb = _span(c0, c1, margin, bp, w)
+    ya, yb = _span(r0, r1, margin, bp, h)
+    # 赤と見えている画素は全画面で 1 回だけ求めて切り出す (2 本の帯は中央で重なるので)
+    red, vis = _red_and_visible(bgr, 0, 0, cfg)
+    red_c, vis_c = red[:, xa:xb], vis[:, xa:xb]                    # 前後に進むとき (行)
+    red_r, vis_r = red[ya:yb, :], vis[ya:yb, :]                    # 左右に進むとき (列)
+    rc = _block_sum(red_c & vis_c, bp, axis=1)      # (行, 塊)
+    vc = _block_sum(vis_c, bp, axis=1)
+    rr = _block_sum(red_r & vis_r, bp, axis=0)      # (塊, 列)
+    vr = _block_sum(vis_r, bp, axis=0)
+    return AheadProfiles(rows_red=rc, rows_vis=vc, rows_x0=xa, rows_base=(c0, c1),
+                         cols_red=rr, cols_vis=vr, cols_y0=ya, cols_base=(r0, r1),
+                         block_px=bp)
 
 
 #: 主軸の向き (``CellMotion`` の ``axis_k``: 0=前 / +1=左 / -1=右 / 2=後) -> (行か列か, 符号)
 #: 画像の上が車体の前 (+x)、左が車体の左 (+y)。
 _AXIS = {0: ("rows", -1), 2: ("rows", +1), 1: ("cols", -1), -1: ("cols", +1), 3: ("cols", +1)}
 
+#: 主軸の向き -> 横ずれ ``lane_m`` (進む向きの左を + とした、通り道からのずれ) を、数える
+#: 範囲を動かす画素の向きに直す符号。機体が通り道の左にずれていれば、通り道は機体から
+#: 見て右に写る。前へ進むとき右は画像の右 (+列)、後ろへ進むときは画像の左、左へ進む
+#: ときは画像の上 (−行)、右へ進むときは画像の下。
+_LANE_SIGN = {0: +1, 2: -1, 1: -1, -1: +1}
+
 
 def boundary_fraction(prof: AheadProfiles, axis_k: int, distance_m: float,
                       config: AheadConfig | None = None,
-                      geometry: CameraGeometry | None = None) -> float | None:
+                      geometry: CameraGeometry | None = None,
+                      lane_m: float = 0.0) -> float | None:
     """主軸 ``axis_k`` の向きに ``distance_m`` 先の境目の位置の、赤の割合 (0〜1)。
 
     境目の位置の ±``window_px`` の行 (列) のうち、見えている画素が十分ある所の
     「赤の画素 / 見えている画素」の最大。画面の外か、機体に隠れていて見えなければ None。
+
+    ``lane_m`` は機体の通り道からの横ずれ (進む向きの左が +、``AheadWatch`` が推定から
+    出す)。数える範囲 (セルの内側) をそのぶん通り道の側へ動かす。
     """
     cfg = config or AheadConfig()
     g = geometry or CALIBRATED_GEOMETRY
-    kind, sign = _AXIS[((axis_k + 1) % 4) - 1]     # 0 / +1 / 2 / -1 にそろえる
+    k = ((axis_k + 1) % 4) - 1                       # 0 / +1 / 2 / -1 にそろえる
+    kind, sign = _AXIS[k]
     if kind == "rows":
-        center, ppm, red, vis = g.cell_center[1], g.px_per_mm_y, prof.rows_red, prof.rows_vis
+        center, ppm = g.cell_center[1], g.px_per_mm_y
+        cross_ppm, origin, base = g.px_per_mm_x, prof.rows_x0, prof.rows_base
+        red, vis = prof.rows_red, prof.rows_vis          # (行, 塊)
     else:
-        center, ppm, red, vis = g.cell_center[0], g.px_per_mm_x, prof.cols_red, prof.cols_vis
+        center, ppm = g.cell_center[0], g.px_per_mm_x
+        cross_ppm, origin, base = g.px_per_mm_y, prof.cols_y0, prof.cols_base
+        red, vis = prof.cols_red.T, prof.cols_vis.T      # (列, 塊)
+    # 横に数える範囲: 横ずれ 0 の範囲を通り道の側へ動かし、塊の単位で選ぶ
+    shift = _LANE_SIGN[k] * lane_m * 1000.0 * cross_ppm
+    bp = prof.block_px
+    b0 = int(round((base[0] + shift - origin) / bp))
+    b1 = int(round((base[1] + shift - origin) / bp))
+    b0, b1 = max(0, b0), min(red.shape[1], b1)
+    if b1 <= b0:
+        return None
+    red = red[:, b0:b1].sum(axis=1)
+    vis = vis[:, b0:b1].sum(axis=1)
+    # 境目の位置の前後
     pos = center + sign * distance_m * 1000.0 * ppm
     lo, hi = int(round(pos)) - cfg.window_px, int(round(pos)) + cfg.window_px + 1
     if hi <= 0 or lo >= len(red):
