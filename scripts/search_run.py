@@ -33,6 +33,7 @@ from krilly.config import load_maze_config
 from krilly.app.exit_codes import EXIT_ABORTED, run_reporting_spi_lost
 from krilly.app.snapshot import save_snapshot
 from krilly.app.motion_fusion import add_fusion_args, motion_fusion_from_args
+from krilly.app.blocked import plan_approach
 from krilly.hal.camera import add_camera_args, camera_kwargs
 from krilly.hal.gyro_sampler import GyroSampler
 from krilly.hal.imu import Bno055Imu
@@ -64,6 +65,7 @@ from krilly.perception.survey import FrameRecord, label_run, write_rows
 from krilly.perception.wall_detect import (
     BODY_DIRS,
     WHITE_YELLOW,
+    body_edge_for,
     WallDetector,
     add_wall_args,
     calibrated_config,
@@ -146,6 +148,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "コーナーの最中に 2.2° まで振れる (8x8 実測)")
     p.add_argument("--no-front-check", action="store_true",
                    help="前進直前の前方壁チェックを無効にする (既定は有効)")
+    p.add_argument("--max-replans", type=int, default=2, metavar="回",
+                   help="--ahead-check が走行中に境目の壁を見て止めたあと、その手前のセルで止まって"
+                        "読み直し、そこから探索を続ける回数の上限 (#188、既定 2)。"
+                        "0 = 走行をやめる (従来)")
     p.add_argument("--no-neighbors", action="store_true",
                    help="左右の隣セルを読まない (#89 を切る。1 セルずつ止まって進む)")
     p.add_argument("--pass-cells", type=int, default=None,
@@ -178,6 +184,9 @@ def _main() -> int | None:
     maze.set_goal_arg(args.goal)
     explorer = Explorer(maze, holonomic=not args.turn_in_place)
     heading_anchored = [False]   # 方位補正が 1 回でも通ったか (以降はガードを狭める、#152)
+    blocked_alarm: list = [None]  # 前方の見張りで止めた警報 (#188)
+    replanned_at: list = [None]   # 止めた後に読み直したセル (探索はそこから続ける、#188)
+    replans = [0]
     neighbors = not args.no_neighbors
     detector = WallDetector(calibrated_config(neighbors=neighbors,
                                               white_tops=args.white_tops))
@@ -343,6 +352,7 @@ def _main() -> int | None:
                               "推定のずれか地図の誤り、止める (#188)",
                               label, a.distance_m * 1000, a.fraction)
                     motion.abort()
+                    blocked_alarm[0] = a
                     stopped = "blocked"
                     break
                 rate = gyro_rate()
@@ -515,6 +525,66 @@ def _main() -> int | None:
                          len(slots))
             return True
 
+        def come_to_rest(limit_s: float = 2.0) -> None:
+            """ランプで減速しきるまで回す (``coast`` は決まった時間だけ回す)。"""
+            drain_gyro()
+            t_end = time.monotonic() + limit_s
+            last = time.monotonic()
+            while time.monotonic() < t_end:
+                if max(abs(v) for v in motion.driver.current_velocity) < 1e-4:
+                    return
+                time.sleep(args.dt)
+                now = time.monotonic(); dt = now - last; last = now
+                motion.update(dt, gyro_rate=gyro_rate())
+
+        def reread_before_edge(facing: Direction) -> tuple[int, int] | None:
+            """前方の見張りで止めた後 (#188): 境目の手前のセルまで境目を越えずに進んで止まる。
+
+            戻り値はそのセル (探索はそこから続け、ループの先頭の ``observe_here`` がそのセルの
+            壁を止まった状態で読んで地図に入れ、``Explorer`` が引き直す)。続けられなければ
+            None。``speed_run`` の ``handle_blocked`` と同じ段取り。
+            """
+            a = blocked_alarm[0]
+            blocked_alarm[0] = None
+            if a is None:
+                log.error("進行中止: 前方の見張りで止めたが、警報が残っていない。")
+                return None
+            if replans[0] >= args.max_replans:
+                log.error("進行中止: 前方の境目の壁で引き直すのは 1 回の探索で %d 回まで (#188)。",
+                          args.max_replans)
+                return None
+            replans[0] += 1
+            come_to_rest()
+            pitch = maze_cfg.cell_pitch_m
+            plan = plan_approach(a.point, a.heading_rad, est.pose[:2], pitch, size=maze.size)
+            log.warning("前方の境目に壁 (#188、%d/%d 回目、見えたのは %.0f mm 先・赤の割合 %.2f): %s",
+                        replans[0], args.max_replans, a.distance_m * 1000, a.fraction,
+                        plan.describe())
+            if plan.cells is None:
+                log.error("進行中止: 止まった所 %s から境目の手前 %s へ、境目を越えずに行けない "
+                          "(推定が大きく狂っている)。", plan.here, plan.edge_cell)
+                return None
+            cx, cy = cell_center(plan.here, pitch)
+            motion.set_reference(x=cx, y=cy, phi=heading_rad(facing))
+            motion.start_move_cells(plan.cells, quarter_turns(facing, plan.direction))
+            stopped = run_primitive(f"境目の手前 {plan.edge_cell} へ {plan.cells} セル",
+                                    max(plan.cells, 1))
+            coast(args.pause)
+            residual = abs(math.degrees(motion.residual()[2]))
+            if stopped is not None or residual > args.max_heading_residual:
+                blocked_alarm[0] = None
+                snapshot(stopped or "rotation")
+                log.error("進行中止: 境目の手前へ進む動作が正常に終わらなかった (%s、回転 %.2f°)。",
+                          stopped or "回転", residual)
+                return None
+            measured = detector.measure(camera.capture())
+            slot = body_edge_for(plan.direction, facing)
+            fraction, threshold = measured[slot][0], detector.cfg.threshold_for(slot)
+            log.warning("  止まって読むと %s 辺の赤の割合 %.2f (しきい値 %.2f): %s", slot, fraction,
+                        threshold, "壁あり -> 地図に入れて引き直す" if fraction >= threshold
+                        else "壁なし -> 走行中の誤検出とみなす")
+            return plan.edge_cell
+
         def execute(steps: list[Step]) -> bool:
             """1 区間 (同じ方角へ ``len(steps)`` セル) を 1 動作で実行する。
 
@@ -542,7 +612,10 @@ def _main() -> int | None:
             if stopped == "blocked":
                 coast(args.pause)
                 snapshot("blocked")
-                log.error("進行中止 (前方の境目に壁、#188)。")
+                if args.max_replans <= 0:
+                    log.error("進行中止 (前方の境目に壁、#188)。")
+                    return False
+                replanned_at[0] = reread_before_edge(facing)
                 return False
             if stopped == "contact":
                 log.error("進行中止: 動作を途中で止めた (動作中の最大の回転 %.2f°)。"
@@ -590,7 +663,14 @@ def _main() -> int | None:
             if args.dry_run:
                 log.info("dry-run のため走行しない。終了。")
                 break
-            if not execute(steps):
+            ok = execute(steps)
+            if replanned_at[0] is not None:
+                # 前方の境目に壁で止め、手前のセルで止まった (#188)。そこから探索を続ける
+                explorer.relocate(replanned_at[0])
+                replanned_at[0] = None
+                stops += 1
+                continue
+            if not ok:
                 log.error("安全チェックで中止した (セル %s 向き %s)。",
                           explorer.cell, explorer.facing.name)
                 break

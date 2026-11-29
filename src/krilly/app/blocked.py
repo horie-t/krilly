@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 from krilly.solver.maze import Direction
 
@@ -60,3 +61,33 @@ def cells_to_edge(here: tuple[int, int], edge_cell: tuple[int, int],
     if cross != 0 or along < 0:
         return None
     return along
+
+
+@dataclass(frozen=True)
+class Approach:
+    """止めた後に、どこからどこまで進んで読み直すか (:func:`plan_approach`)。"""
+
+    here: tuple[int, int]           # 止まった所のセル
+    edge_cell: tuple[int, int]      # 境目の手前のセル (ここで止まって読み直す)
+    direction: Direction            # そのセルから見た境目の方角
+    cells: int | None               # here -> edge_cell に進むセル数。None なら行けない
+
+    def describe(self) -> str:
+        return (f"{self.edge_cell} の {self.direction.name} 側。いま {self.here} に居るので、"
+                + ("境目を越えずに手前へ行けない" if self.cells is None
+                   else f"{self.cells} セル進んで止まって読み直す"))
+
+
+def plan_approach(point: tuple[float, float], heading_rad: float,
+                  pose_xy: tuple[float, float], pitch_m: float,
+                  size: int | None = None) -> Approach:
+    """警報 (境目の位置と進む向き) と今の推定位置から、読み直す段取りを決める。
+
+    ``size`` を渡すと、手前のセルが迷路の外なら行けないとする。
+    """
+    edge_cell, d = blocked_edge(point, heading_rad, pitch_m)
+    here = cell_of(pose_xy[0], pose_xy[1], pitch_m)
+    n = cells_to_edge(here, edge_cell, d)
+    if size is not None and not (0 <= edge_cell[0] < size and 0 <= edge_cell[1] < size):
+        n = None
+    return Approach(here, edge_cell, d, n)
