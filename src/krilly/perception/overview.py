@@ -1,0 +1,301 @@
+"""俯瞰の撮影実験 (#192): 高い位置から斜めに撮った迷路の画像で、辺ごとに壁を読めるかを測る。
+
+純計算 (画像と迷路と姿勢を受け取る)。撮影は ``scripts.overview_shot``、まとめは
+``scripts.overview_report``。
+
+座標: 迷路の座標 [mm] でセル (i, j) の中央が (i·180, j·180)、東が +x・北が +y・上が +z。
+壁の上面はすべて高さ 50 mm の平面にあり、カメラはそれより高いので**上面は隠れない**
+(読めるかは解像度で決まる、#192)。
+
+- :class:`CameraModel`: 内部 (焦点距離・中心・歪み) と外部 (位置・方位・俯角・回転) から
+  迷路の点を画像へ写す。内部の既定値は公称値 (Camera Module 3 の標準 4.74 mm / Wide
+  2.75 mm、画素 1.4 µm)。Wide は歪みが大きいので、正しく測るには較正した値を渡すこと
+- :func:`edge_score`: 辺の壁の上面の中心線に沿って「赤さ」(``R − G``) を拾い、中央値を返す。
+  柱 (両端 12 mm + 余裕) は数えない — 柱の上面は会場で白のことがある
+- :func:`refine_pose`: **近くの**辺 (正解の迷路で壁あり/なしが分かっているもの) に赤さが
+  乗るように姿勢を合わせる (Nelder–Mead)。#194 で実際にやる「近くで向きを当てはめて
+  遠くを読む」と同じ形。mm-7 の記録では「仰角 0.2° のずれが 1 セルのずれ」なので、
+  撮った画像ごとに合わせ直すのは必須
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+
+import cv2
+import numpy as np
+
+from krilly.solver.maze import Direction, Maze
+
+PITCH_MM = 180.0
+WALL_TOP_Z_MM = 50.0
+WALL_WIDTH_MM = 12.0
+#: 中心線のうち数える範囲 (辺の中央から ±、柱 6 mm と余裕を除く)
+SAMPLE_HALF_MM = 72.0
+SAMPLE_STEP_MM = 4.0
+
+#: 公称の焦点距離 [mm] (センサーの型番 -> 焦点距離)。画素は 1.4 µm。
+NOMINAL_FOCAL_MM = {"imx708": 4.74, "imx708_wide": 2.75}
+PIXEL_MM = 0.0014
+
+
+@dataclass(frozen=True)
+class CameraModel:
+    """ピンホール + 歪み (OpenCV の k1, k2, p1, p2, k3)。"""
+
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+    x_mm: float
+    y_mm: float
+    z_mm: float
+    azimuth_deg: float      # 迷路の東から反時計回り
+    pitch_deg: float        # 水平から下向きが +
+    roll_deg: float = 0.0
+    dist: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0)
+
+    @classmethod
+    def nominal(cls, model: str, size: tuple[int, int], pos_cells: tuple[float, float],
+                height_m: float, azimuth_deg: float, pitch_deg: float,
+                scale: float = 1.0) -> "CameraModel":
+        """公称の内部パラメータと、撮影の記録 (``overview_shot`` の JSON) から作る。"""
+        f_mm = NOMINAL_FOCAL_MM.get(model, NOMINAL_FOCAL_MM["imx708"])
+        f = f_mm / PIXEL_MM * scale
+        w, h = size
+        return cls(f, f, w / 2.0, h / 2.0, pos_cells[0] * PITCH_MM, pos_cells[1] * PITCH_MM,
+                   height_m * 1000.0, azimuth_deg, pitch_deg)
+
+    def rotation(self) -> np.ndarray:
+        """迷路 -> カメラ (OpenCV: x 右 / y 下 / z 前) の回転行列。"""
+        a, p, r = (math.radians(v) for v in (self.azimuth_deg, self.pitch_deg, self.roll_deg))
+        fwd = np.array([math.cos(a) * math.cos(p), math.sin(a) * math.cos(p), -math.sin(p)])
+        right = np.array([math.sin(a), -math.cos(a), 0.0])
+        down = np.cross(fwd, right)
+        rot = np.stack([right, down, fwd])
+        cr, sr = math.cos(r), math.sin(r)
+        roll = np.array([[cr, -sr, 0.0], [sr, cr, 0.0], [0.0, 0.0, 1.0]])
+        return roll @ rot
+
+    def matrix(self) -> np.ndarray:
+        return np.array([[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]])
+
+    def project(self, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(N, 3) [mm] -> (N, 2) 画素と、カメラの前にあるか (N,)。"""
+        rot = self.rotation()
+        c = np.array([self.x_mm, self.y_mm, self.z_mm])
+        cam = (pts - c) @ rot.T
+        front = cam[:, 2] > 10.0
+        rvec, _ = cv2.Rodrigues(rot)
+        tvec = -rot @ c
+        uv, _ = cv2.projectPoints(pts.astype(np.float64), rvec, tvec, self.matrix(),
+                                  np.array(self.dist, dtype=np.float64))
+        return uv.reshape(-1, 2), front
+
+    def with_offsets(self, d: np.ndarray) -> "CameraModel":
+        """(dx, dy, dz [mm], d方位, d俯角, d回転 [°]) だけずらしたもの。"""
+        return replace(self, x_mm=self.x_mm + d[0], y_mm=self.y_mm + d[1], z_mm=self.z_mm + d[2],
+                       azimuth_deg=self.azimuth_deg + d[3], pitch_deg=self.pitch_deg + d[4],
+                       roll_deg=self.roll_deg + d[5])
+
+    def scaled(self, s: float) -> "CameraModel":
+        """画像を ``s`` 倍に縮めた (拡げた) ときの内部パラメータ。"""
+        return replace(self, fx=self.fx * s, fy=self.fy * s, cx=self.cx * s, cy=self.cy * s)
+
+
+# -- 迷路の辺 ------------------------------------------------------------------
+@dataclass(frozen=True)
+class Edge:
+    cell: tuple[int, int]
+    direction: Direction            # N か E (共有の辺を 1 回ずつ数える) か、外周の S / W
+    present: bool
+    outer: bool
+
+    def midpoint(self) -> tuple[float, float]:
+        x, y = self.cell[0] * PITCH_MM, self.cell[1] * PITCH_MM
+        dx, dy = self.direction.delta
+        return x + dx * PITCH_MM / 2.0, y + dy * PITCH_MM / 2.0
+
+    def along(self) -> tuple[float, float]:
+        """辺の向き (単位ベクトル)。N/S の辺は東西に、E/W の辺は南北に延びる。"""
+        return (1.0, 0.0) if self.direction in (Direction.N, Direction.S) else (0.0, 1.0)
+
+
+def maze_edges(maze: Maze, observed=None) -> list[Edge]:
+    """迷路のすべての辺を 1 回ずつ (内側は N と E、外周は 4 方向)。``observed`` を渡すと
+    確定した辺だけ (``solver.maze_file.is_observed``)。"""
+    from krilly.solver.maze_file import is_observed
+
+    out = []
+    n = maze.size
+    for x in range(n):
+        for y in range(n):
+            for d in Direction:
+                nb = maze.neighbor(x, y, d)
+                outer = not maze.in_bounds(*nb)
+                if not outer and d not in (Direction.N, Direction.E):
+                    continue
+                if not is_observed(maze, observed, (x, y), d):
+                    continue
+                out.append(Edge((x, y), d, maze.has_wall(x, y, d), outer))
+    return out
+
+
+def edge_samples(edge: Edge, across_mm: float = 0.0) -> np.ndarray:
+    """壁の上面の中心線 (から ``across_mm`` ずらした線) の上の点 (N, 3) [mm]。"""
+    mx, my = edge.midpoint()
+    ax, ay = edge.along()
+    nx, ny = -ay, ax
+    t = np.arange(-SAMPLE_HALF_MM, SAMPLE_HALF_MM + 1e-6, SAMPLE_STEP_MM)
+    return np.stack([mx + t * ax + across_mm * nx, my + t * ay + across_mm * ny,
+                     np.full_like(t, WALL_TOP_Z_MM)], axis=1)
+
+
+# -- 画像 ----------------------------------------------------------------------
+def redness_map(bgr: np.ndarray, spread_px: int = 1) -> np.ndarray:
+    """赤さ ``R − G`` (0 未満は 0、float32)。``spread_px`` の幅で最大値を広げる
+    (細い壁の中心線が姿勢の誤差で 1 px ずれても拾えるように)。
+
+    ``R − max(G, B)`` にしないこと (昼の光で壁の上面がマゼンタ寄りに写る、
+    ``wall_end.redness`` と同じ理由)。2 値のマスクも使わない — 遠くの壁の上面は
+    1 px より細く写り、薄まった赤がしきい値の下に落ちる。
+    """
+    g = bgr[..., 1].astype(np.int16)
+    r = bgr[..., 2].astype(np.int16)
+    red = np.clip(r - g, 0, 255).astype(np.float32)
+    if spread_px > 0:
+        k = 2 * spread_px + 1
+        red = cv2.dilate(red, np.ones((k, k), np.uint8))
+    return red
+
+
+def _bilinear(img: np.ndarray, uv: np.ndarray) -> np.ndarray:
+    h, w = img.shape[:2]
+    u = np.clip(uv[:, 0], 0, w - 1.001)
+    v = np.clip(uv[:, 1], 0, h - 1.001)
+    u0, v0 = np.floor(u).astype(int), np.floor(v).astype(int)
+    fu, fv = u - u0, v - v0
+    return ((1 - fu) * (1 - fv) * img[v0, u0] + fu * (1 - fv) * img[v0, u0 + 1]
+            + (1 - fu) * fv * img[v0 + 1, u0] + fu * fv * img[v0 + 1, u0 + 1])
+
+
+def edge_score(red: np.ndarray, cam: CameraModel, edge: Edge) -> float | None:
+    """辺の中心線に沿った赤さの中央値。画面の外 (半分以上) かカメラの後ろなら None。"""
+    uv, front = cam.project(edge_samples(edge))
+    h, w = red.shape[:2]
+    inside = front & (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
+    if inside.sum() < 0.5 * len(inside):
+        return None
+    return float(np.median(_bilinear(red, uv[inside])))
+
+
+def edge_geometry(cam: CameraModel, edge: Edge) -> dict:
+    """辺の見え方: カメラからの水平距離 [m]、視線と辺の角度 [°] (0 = 視線に沿う / 90 = 直交)、
+    画面の上での長さと壁の上面の幅 [px]。"""
+    mx, my = edge.midpoint()
+    dx, dy = mx - cam.x_mm, my - cam.y_mm
+    dist = math.hypot(dx, dy)
+    ax, ay = edge.along()
+    cosang = abs(dx * ax + dy * ay) / max(dist, 1e-6)
+    angle = math.degrees(math.acos(min(1.0, cosang)))
+    ends = np.array([[mx - ax * 84, my - ay * 84, WALL_TOP_Z_MM],
+                     [mx + ax * 84, my + ay * 84, WALL_TOP_Z_MM],
+                     [mx - ay * 6, my + ax * 6, WALL_TOP_Z_MM],
+                     [mx + ay * 6, my - ax * 6, WALL_TOP_Z_MM]])
+    uv, _ = cam.project(ends)
+    line = uv[1] - uv[0]
+    length = float(np.linalg.norm(line))
+    across = uv[3] - uv[2]
+    # 壁の上面の太さは、画面の上の壁の線に**直交する**成分 (斜めに見た辺では、12 mm の
+    # 横幅の大部分が線に沿った向きに写り、太さには効かない)
+    if length > 1e-9:
+        u = line / length
+        width = float(np.linalg.norm(across - np.dot(across, u) * u))
+    else:
+        width = float(np.linalg.norm(across))
+    return {"dist_m": dist / 1000.0, "angle_deg": angle, "length_px": length, "width_px": width}
+
+
+# -- 姿勢の当てはめ ---------------------------------------------------------------
+def nelder_mead(f, x0: np.ndarray, step: np.ndarray, iters: int = 300, tol: float = 1e-4):
+    """小さな Nelder–Mead (最小化)。scipy に頼らない。"""
+    n = len(x0)
+    pts = [x0.astype(float)] + [x0 + np.eye(n)[i] * step[i] for i in range(n)]
+    vals = [f(p) for p in pts]
+    for _ in range(iters):
+        order = np.argsort(vals)
+        pts = [pts[i] for i in order]
+        vals = [vals[i] for i in order]
+        if abs(vals[-1] - vals[0]) <= tol * (abs(vals[0]) + 1e-9):
+            break
+        cen = np.mean(pts[:-1], axis=0)
+        xr = cen + (cen - pts[-1])
+        fr = f(xr)
+        if fr < vals[0]:
+            xe = cen + 2.0 * (cen - pts[-1])
+            fe = f(xe)
+            pts[-1], vals[-1] = (xe, fe) if fe < fr else (xr, fr)
+        elif fr < vals[-2]:
+            pts[-1], vals[-1] = xr, fr
+        else:
+            xc = cen + 0.5 * (pts[-1] - cen)
+            fc = f(xc)
+            if fc < vals[-1]:
+                pts[-1], vals[-1] = xc, fc
+            else:
+                pts = [pts[0]] + [pts[0] + 0.5 * (p - pts[0]) for p in pts[1:]]
+                vals = [vals[0]] + [f(p) for p in pts[1:]]
+    i = int(np.argmin(vals))
+    return pts[i], vals[i]
+
+
+def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
+                near_m: float = 1.5) -> tuple[CameraModel, dict]:
+    """近くの辺 (水平距離 ``near_m`` 以内) に赤さが乗るように姿勢を合わせる。
+
+    目的関数 = (壁ありの辺の赤さの平均) − (壁なしの辺の赤さの平均)。ぼかした赤さで
+    大まかに合わせてから、細かい赤さで詰める。戻り値は (合わせた姿勢, 記録)。
+    """
+    near = [e for e in edges if edge_geometry(cam, e)["dist_m"] <= near_m]
+    pres = [e for e in near if e.present]
+    absn = [e for e in near if not e.present]
+    if not pres:
+        return cam, {"near_edges": len(near), "note": "近くに壁が無いので合わせない"}
+    base = redness_map(bgr, spread_px=1)
+
+    def objective_for(red):
+        def f(d):
+            c = cam.with_offsets(d)
+            sp = [edge_score(red, c, e) for e in pres]
+            sa = [edge_score(red, c, e) for e in absn]
+            sp = [s for s in sp if s is not None]
+            sa = [s for s in sa if s is not None]
+            if len(sp) < max(3, len(pres) // 3):
+                return 1e6
+            return -(np.mean(sp) - (np.mean(sa) if sa else 0.0))
+        return f
+
+    d = np.zeros(6)
+    before = -objective_for(base)(d)
+    for sigma, step in ((6.0, np.array([20, 20, 20, 1.0, 1.0, 1.0])),
+                        (2.0, np.array([6, 6, 6, 0.3, 0.3, 0.3])),
+                        (0.0, np.array([2, 2, 2, 0.1, 0.1, 0.1]))):
+        red = cv2.GaussianBlur(base, (0, 0), sigma) if sigma > 0 else base
+        d, _ = nelder_mead(objective_for(red), d, step)
+    after = -objective_for(base)(d)
+    return cam.with_offsets(d), {"near_edges": len(near), "offsets": [float(v) for v in d],
+                                 "contrast_before": float(before), "contrast_after": float(after)}
+
+
+def score_edges(bgr: np.ndarray, cam: CameraModel, edges: list[Edge]) -> list[dict]:
+    """辺ごとの赤さと見え方。"""
+    red = redness_map(bgr, spread_px=1)
+    rows = []
+    for e in edges:
+        s = edge_score(red, cam, e)
+        if s is None:
+            continue
+        rows.append({"cell": e.cell, "dir": e.direction.name, "present": e.present,
+                     "outer": e.outer, "score": s, **edge_geometry(cam, e)})
+    return rows
