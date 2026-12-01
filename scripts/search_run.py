@@ -74,6 +74,7 @@ from krilly.perception.wall_detect import (
     path_check_slots,
 )
 from krilly.solver.maze import Direction, Maze
+from krilly.solver.maze_file import save_maze
 from krilly.strategy.explorer import (
     Explorer,
     Step,
@@ -162,6 +163,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "残す (#78。ラベルは走行後に確定した地図から貼る)")
     p.add_argument("--truth-maze", default=None, metavar="FILE",
                    help="正解ラベルに使う既知形状の迷路 (既定: 走行後に確定した地図)")
+    p.add_argument("--explore-all", action="store_true",
+                   help="全面探索 (#217): ゴールではなく、届くセルの壁をすべて観測するまで走る。"
+                        "16x16 で停止 200 回前後 (5 分程度) かかる")
+    p.add_argument("--save-maze", default=None, metavar="FILE",
+                   help="終わったとき (途中で止めても) 確定した迷路を FILE に ASCII で、"
+                        "確定した辺を FILE.json に書く (#217、俯瞰カメラの正解 #192)")
     add_camera_args(p)
     add_wall_args(p)
     add_fusion_args(p)
@@ -182,7 +189,12 @@ def _main() -> int | None:
     maze = Maze(args.size) if args.size else Maze.from_config(maze_cfg)
     maze.set_outer_walls()
     maze.set_goal_arg(args.goal)
-    explorer = Explorer(maze, holonomic=not args.turn_in_place)
+    explorer = Explorer(maze, holonomic=not args.turn_in_place, explore_all=args.explore_all)
+    if args.explore_all:
+        if args.max_steps == build_parser().get_default("max_steps"):
+            args.max_steps = 1000          # 16x16 の全面探索は 200 回では足りない
+        log.info("全面探索 (#217): 届くセルの壁をすべて観測するまで走る (上限 %d 回)",
+                 args.max_steps)
     heading_anchored = [False]   # 方位補正が 1 回でも通ったか (以降はガードを狭める、#152)
     blocked_alarm: list = [None]  # 前方の見張りで止めた警報 (#188)
     replanned_at: list = [None]   # 止めた後に読み直したセル (探索はそこから続ける、#188)
@@ -643,46 +655,61 @@ def _main() -> int | None:
 
         # -- 探索ラン本体 ---------------------------------------------------
         stops = 0
-        for _ in range(args.max_steps):
-            log.info("%s", explorer.progress())
-            observe_here()
-            if args.verbose:
-                log.info("現在の迷路:\n%s", maze.to_ascii())
-            try:
-                steps = explorer.plan_leg(pass_cells)
-            except Unreachable as e:
-                log.error("探索中止: %s", e)
-                break
-            if not steps:
-                log.info("ゴール到達! %d 手 / %d 停止 / 訪問 %d セル / 壁が確定 %d セル",
-                         explorer.steps, stops, len(explorer.visited),
-                         len(explorer.known))
-                break
-            log.info("  次の1手: %s へ %d セル -> %s",
-                     steps[0].direction.name, len(steps), steps[-1].to_cell)
-            if args.dry_run:
-                log.info("dry-run のため走行しない。終了。")
-                break
-            ok = execute(steps)
-            if replanned_at[0] is not None:
-                # 前方の境目に壁で止め、手前のセルで止まった (#188)。そこから探索を続ける
-                explorer.relocate(replanned_at[0])
-                replanned_at[0] = None
+
+        def search_loop() -> None:
+            nonlocal stops
+            for _ in range(args.max_steps):
+                log.info("%s", explorer.progress())
+                observe_here()
+                if args.verbose:
+                    log.info("現在の迷路:\n%s", maze.to_ascii())
+                try:
+                    steps = explorer.plan_leg(pass_cells)
+                except Unreachable as e:
+                    log.error("探索中止: %s", e)
+                    break
+                if not steps:
+                    log.info("%s %d 手 / %d 停止 / 訪問 %d セル / 壁が確定 %d セル",
+                             "全面探索が終わった (届くセルはすべて確定)。" if args.explore_all
+                             else "ゴール到達!",
+                             explorer.steps, stops, len(explorer.visited),
+                             len(explorer.known))
+                    break
+                log.info("  次の1手: %s へ %d セル -> %s",
+                         steps[0].direction.name, len(steps), steps[-1].to_cell)
+                if args.dry_run:
+                    log.info("dry-run のため走行しない。終了。")
+                    break
+                ok = execute(steps)
+                if replanned_at[0] is not None:
+                    # 前方の境目に壁で止め、手前のセルで止まった (#188)。そこから探索を続ける
+                    explorer.relocate(replanned_at[0])
+                    replanned_at[0] = None
+                    stops += 1
+                    continue
+                if not ok:
+                    log.error("安全チェックで中止した (セル %s 向き %s)。",
+                              explorer.cell, explorer.facing.name)
+                    break
                 stops += 1
-                continue
-            if not ok:
-                log.error("安全チェックで中止した (セル %s 向き %s)。",
-                          explorer.cell, explorer.facing.name)
-                break
-            stops += 1
-            for step in steps:
-                explorer.advance(step)
-            x, y = est.pose[0], est.pose[1]
-            log.info("  推定 X=%.4f Y=%.4f φ=%+.1f° (セル %s の中心は %s)",
-                     x, y, math.degrees(est.pose[2]), explorer.cell,
-                     tuple(round(c * maze_cfg.cell_pitch_m, 4) for c in explorer.cell))
-        else:
-            log.warning("%d 手で終わらなかった (現在 %s)", args.max_steps, explorer.cell)
+                for step in steps:
+                    explorer.advance(step)
+                x, y = est.pose[0], est.pose[1]
+                log.info("  推定 X=%.4f Y=%.4f φ=%+.1f° (セル %s の中心は %s)",
+                         x, y, math.degrees(est.pose[2]), explorer.cell,
+                         tuple(round(c * maze_cfg.cell_pitch_m, 4) for c in explorer.cell))
+            else:
+                log.warning("%d 手で終わらなかった (現在 %s)", args.max_steps, explorer.cell)
+
+        try:
+            search_loop()
+        finally:
+            # 途中で止めても (Ctrl-C・中止)、それまでに確定した分は残す (#217)
+            if args.save_maze:
+                paths = save_maze(args.save_maze, maze, explorer.observed,
+                                  note=("全面探索" if args.explore_all else "探索")
+                                  + f" / 停止 {stops} 回 / 確定 {len(explorer.known)} セル")
+                log.info("確定した迷路を保存した: %s (確定した辺は %s)", *paths)
 
         log.info("判明した迷路:\n%s", maze.to_ascii())
         if survey:
