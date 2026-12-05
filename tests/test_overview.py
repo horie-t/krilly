@@ -117,3 +117,19 @@ def test_overview_report_end_to_end(tmp_path, capsys):
     assert "のうち誤り 0 本" in text
     assert (tmp_path / "out" / "s_000_d2.0_overlay.jpg").exists()
     assert json.loads((tmp_path / "s_000.json").read_text())["pitch_deg"] == 12.4
+
+
+@pytest.mark.parametrize("off", [[-30.0, -30.0, -15.0, -4.0, -5.0, 3.0],
+                                 [20.0, 20.0, 20.0, 5.0, 5.0, 0.0]])
+def test_refine_pose_from_a_hand_measured_start(scene, off):
+    """巻尺 (±3 cm) と傾斜計 (±5°) で測った程度のずれからでも合う (格子の総当たりで、
+    1 セルずれた偽の解に落ちない)。"""
+    maze, truth_cam, img = scene
+    edges = maze_edges(maze)
+    fitted, _ = refine_pose(img, truth_cam.with_offsets(np.array(off)), edges, near_m=1.2)
+    assert abs(fitted.pitch_deg - truth_cam.pitch_deg) < 0.3
+    assert abs(fitted.azimuth_deg - truth_cam.azimuth_deg) < 0.3
+    rows = score_edges(img, fitted, edges)
+    pres = [r["score"] for r in rows if r["present"]]
+    absn = [r["score"] for r in rows if not r["present"]]
+    assert min(pres) > 2 * max(absn)

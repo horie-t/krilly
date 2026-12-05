@@ -250,12 +250,38 @@ def nelder_mead(f, x0: np.ndarray, step: np.ndarray, iters: int = 300, tol: floa
     return pts[i], vals[i]
 
 
+def _batch_scores(red: np.ndarray, cam: CameraModel, samples: np.ndarray,
+                  n_per: int) -> np.ndarray:
+    """辺ごとの赤さの中央値を一度の射影でまとめて出す (``samples`` は辺ごとに ``n_per`` 点ずつ)。
+    半分以上が画面の外かカメラの後ろの辺は NaN。"""
+    uv, front = cam.project(samples)
+    h, w = red.shape[:2]
+    inside = front & (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
+    vals = _bilinear(red, uv).reshape(-1, n_per)
+    ok = inside.reshape(-1, n_per)
+    enough = ok.sum(axis=1) >= 0.5 * n_per
+    med = np.full(len(vals), np.nan)
+    if enough.any():
+        v = np.where(ok[enough], vals[enough], np.nan)
+        med[enough] = np.nanmedian(v, axis=1)
+    return med
+
+
 def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
-                near_m: float = 1.5) -> tuple[CameraModel, dict]:
+                near_m: float = 1.5, search_deg: float = 6.0) -> tuple[CameraModel, dict]:
     """近くの辺 (水平距離 ``near_m`` 以内) に赤さが乗るように姿勢を合わせる。
 
-    目的関数 = (壁ありの辺の赤さの平均) − (壁なしの辺の赤さの平均)。ぼかした赤さで
-    大まかに合わせてから、細かい赤さで詰める。戻り値は (合わせた姿勢, 記録)。
+    目的関数 = (壁ありの辺の赤さの平均) − (壁なしの辺の赤さの平均)。
+
+    手で測った初期値は、角度で数度・位置で数 cm ずれる。**迷路の格子はほぼ周期的なので、
+    俯角が数度ずれると遠くの行が 1 セルずれた所でもそれらしく合ってしまう** (合成画像で
+    俯角 +4〜6° の偽の解に 4/12 回落ちた)。そこで:
+
+    1. 強くぼかした赤さで、方位 × 俯角を ±``search_deg`` の格子で総当たり (位置は巻尺の値)
+    2. 角度だけ Nelder–Mead
+    3. ぼかしを弱めながら 6 つ全部 (各段で単体を作り直して 2 回)
+
+    戻り値は (合わせた姿勢, 記録)。
     """
     near = [e for e in edges if edge_geometry(cam, e)["dist_m"] <= near_m]
     pres = [e for e in near if e.present]
@@ -263,29 +289,54 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
     if not pres:
         return cam, {"near_edges": len(near), "note": "近くに壁が無いので合わせない"}
     base = redness_map(bgr, spread_px=1)
+    n_per = len(edge_samples(pres[0]))
+    samples = np.concatenate([edge_samples(e) for e in pres + absn])
+    n_p = len(pres)
 
     def objective_for(red):
         def f(d):
-            c = cam.with_offsets(d)
-            sp = [edge_score(red, c, e) for e in pres]
-            sa = [edge_score(red, c, e) for e in absn]
-            sp = [s for s in sp if s is not None]
-            sa = [s for s in sa if s is not None]
-            if len(sp) < max(3, len(pres) // 3):
+            med = _batch_scores(red, cam.with_offsets(d), samples, n_per)
+            sp, sa = med[:n_p], med[n_p:]
+            sp, sa = sp[~np.isnan(sp)], sa[~np.isnan(sa)]
+            if len(sp) < max(3, n_p // 3):
                 return 1e6
-            return -(np.mean(sp) - (np.mean(sa) if sa else 0.0))
+            return -(float(np.mean(sp)) - (float(np.mean(sa)) if len(sa) else 0.0))
         return f
 
     d = np.zeros(6)
     before = -objective_for(base)(d)
-    for sigma, step in ((6.0, np.array([20, 20, 20, 1.0, 1.0, 1.0])),
+    h = base.shape[0]
+    big = max(4.0, h / 100.0)                # 1296 px で 13 px、2592 px で 26 px
+    # 1. 方位 × 俯角の総当たり
+    red = cv2.GaussianBlur(base, (0, 0), big)
+    f = objective_for(red)
+    grid = np.arange(-search_deg, search_deg + 1e-9, 0.5)
+    best = (f(d), 0.0, 0.0)
+    for da in grid:
+        for dp in grid:
+            v = f(np.array([0, 0, 0, da, dp, 0.0]))
+            if v < best[0]:
+                best = (v, da, dp)
+    d = np.array([0, 0, 0, best[1], best[2], 0.0])
+    # 2. 角度だけ
+    for sigma, step in ((big, 1.0), (big / 2.0, 0.5)):
+        red = cv2.GaussianBlur(base, (0, 0), sigma)
+        fo = objective_for(red)
+        a, _ = nelder_mead(lambda a: fo(np.concatenate([d[:3], a])), d[3:].copy(),
+                           np.full(3, step))
+        d = np.concatenate([d[:3], a])
+    # 3. 6 つ全部
+    for sigma, step in ((big / 2.0, np.array([40, 40, 40, 1.0, 1.0, 1.0])),
+                        (6.0 * h / 1296, np.array([20, 20, 20, 0.5, 0.5, 0.5])),
                         (2.0, np.array([6, 6, 6, 0.3, 0.3, 0.3])),
                         (0.0, np.array([2, 2, 2, 0.1, 0.1, 0.1]))):
         red = cv2.GaussianBlur(base, (0, 0), sigma) if sigma > 0 else base
-        d, _ = nelder_mead(objective_for(red), d, step)
+        for _ in range(2):
+            d, _ = nelder_mead(objective_for(red), d, step)
     after = -objective_for(base)(d)
     return cam.with_offsets(d), {"near_edges": len(near), "offsets": [float(v) for v in d],
-                                 "contrast_before": float(before), "contrast_after": float(after)}
+                                 "contrast_before": float(before), "contrast_after": float(after),
+                                 "grid_best_deg": [float(best[1]), float(best[2])]}
 
 
 def score_edges(bgr: np.ndarray, cam: CameraModel, edges: list[Edge]) -> list[dict]:
