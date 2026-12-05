@@ -268,7 +268,7 @@ def _batch_scores(red: np.ndarray, cam: CameraModel, samples: np.ndarray,
 
 
 def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
-                near_m: float = 1.5, search_deg: float = 6.0) -> tuple[CameraModel, dict]:
+                near_m: float = 1.5, search_deg: float = 12.0) -> tuple[CameraModel, dict]:
     """近くの辺 (水平距離 ``near_m`` 以内) に赤さが乗るように姿勢を合わせる。
 
     目的関数 = (壁ありの辺の赤さの平均) − (壁なしの辺の赤さの平均)。
@@ -277,7 +277,8 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
     俯角が数度ずれると遠くの行が 1 セルずれた所でもそれらしく合ってしまう** (合成画像で
     俯角 +4〜6° の偽の解に 4/12 回落ちた)。そこで:
 
-    1. 強くぼかした赤さで、方位 × 俯角を ±``search_deg`` の格子で総当たり (位置は巻尺の値)
+    1. 強くぼかした赤さで、方位 × 俯角を ±``search_deg`` の格子で総当たり (位置は巻尺の値)。
+       家の予行 (2026-12-05) では三脚の方位が目で合わせて 4〜11° ずれていたので ±12°
     2. 角度だけ Nelder–Mead
     3. ぼかしを弱めながら 6 つ全部 (各段で単体を作り直して 2 回)
 
