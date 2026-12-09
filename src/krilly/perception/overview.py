@@ -340,6 +340,53 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
                                  "grid_best_deg": [float(best[1]), float(best[2])]}
 
 
+def pose_from_rt(base: CameraModel, rot: np.ndarray, tvec: np.ndarray) -> CameraModel:
+    """OpenCV の回転 (迷路 -> カメラ) と並進から、位置・方位・俯角・回転を取り出す
+    (:meth:`CameraModel.rotation` の逆)。内部パラメータは ``base`` のまま。"""
+    c = -rot.T @ np.ravel(tvec)
+    fwd = rot[2]
+    az = math.degrees(math.atan2(fwd[1], fwd[0]))
+    pitch = math.degrees(-math.asin(max(-1.0, min(1.0, fwd[2]))))
+    level = replace(base, azimuth_deg=az, pitch_deg=pitch, roll_deg=0.0).rotation()
+    rr = rot @ level.T
+    roll = math.degrees(math.atan2(rr[1, 0], rr[0, 0]))
+    return replace(base, x_mm=float(c[0]), y_mm=float(c[1]), z_mm=float(c[2]),
+                   azimuth_deg=az, pitch_deg=pitch, roll_deg=roll)
+
+
+def pose_from_corners(base: CameraModel, corners_px: list[tuple[float, float]],
+                      maze_size: int) -> list[tuple[float, CameraModel]]:
+    """画像の上の迷路の外周の 4 隅 (柱の上面) から、カメラの位置と向きを求める。
+
+    巻尺で位置を測れないとき (会場、三脚を遠くに置いたとき) の初期値。``corners_px`` は
+    外周の 4 隅を**画像の上で周りを回る順に** (どの隅から始めても、どちら回りでもよい)。
+    迷路のどの隅に当たるかは分からないので、8 通り (4 つの始まり × 2 つの回り方) を
+    解いて、再投影の誤差が小さい順に (誤差 [px], 姿勢) を返す。カメラの後ろに来る解は除く。
+    """
+    half = PITCH_MM / 2.0
+    far = (maze_size - 1) * PITCH_MM + half
+    world = [(-half, -half), (far, -half), (far, far), (-half, far)]    # 南西・南東・北東・北西
+    obj = np.array([[x, y, WALL_TOP_Z_MM] for x, y in world], dtype=np.float64)
+    img = np.array(corners_px, dtype=np.float64)
+    out = []
+    for order in (img, img[::-1]):
+        for k in range(4):
+            pts = np.roll(order, k, axis=0)
+            ok, rvec, tvec = cv2.solvePnP(obj, pts, base.matrix(),
+                                          np.array(base.dist, dtype=np.float64),
+                                          flags=cv2.SOLVEPNP_IPPE)
+            if not ok:
+                continue
+            rot, _ = cv2.Rodrigues(rvec)
+            cam = pose_from_rt(base, rot, tvec)
+            uv, front = cam.project(obj)
+            if not front.all() or cam.z_mm <= WALL_TOP_Z_MM:
+                continue
+            err = float(np.sqrt(np.mean(np.sum((uv - pts) ** 2, axis=1))))
+            out.append((err, cam))
+    return sorted(out, key=lambda t: t[0])
+
+
 def score_edges(bgr: np.ndarray, cam: CameraModel, edges: list[Edge]) -> list[dict]:
     """辺ごとの赤さと見え方。"""
     red = redness_map(bgr, spread_px=1)

@@ -35,6 +35,7 @@ import numpy as np
 from krilly.perception.overview import (
     CameraModel,
     maze_edges,
+    pose_from_corners,
     refine_pose,
     score_edges,
 )
@@ -74,15 +75,51 @@ def load_shot(path: Path, downscale: float = 1.0, calib: str | None = None):
 
 
 def auto_threshold(rows: list[dict], near_m: float) -> float:
-    """近くの辺から決める: 壁ありの下から 5% と壁なしの最大の真ん中。"""
-    near = [r for r in rows if r["dist_m"] <= near_m]
-    pres = [r["score"] for r in near if r["present"]]
-    absn = [r["score"] for r in near if not r["present"]]
-    if not pres:
+    """誤りが最も少なくなるしきい値 (正解から決める。同じ数なら壁ありと壁なしの間の
+    すき間が広い所)。**実験の物差しとして**「どこまで分けられるか」を見るためのもので、
+    走行で使うしきい値ではない。``near_m`` は互換のために受け取るだけ。
+
+    はじめは「近くの壁ありの下から 5% と壁なしの最大の真ん中」にしていたが、赤さ 0 の
+    壁ありが混じるとしきい値が 0 になり、壁なしをすべて壁と数えた (Wide 0.6 m・EV −2 で
+    66 本、2026-12-09)。
+    """
+    scores = sorted({r["score"] for r in rows})
+    if not scores:
         return 20.0
-    lo = float(np.percentile(pres, 5))
-    hi = max(absn) if absn else 0.0
-    return 0.5 * (lo + hi)
+    cands = [scores[0] - 1.0] + [(a + b) / 2.0 for a, b in zip(scores, scores[1:])] + [scores[-1] + 1.0]
+    best = None
+    for t in cands:
+        err = sum((r["score"] >= t) != r["present"] for r in rows)
+        below = max([r["score"] for r in rows if r["score"] < t], default=t)
+        above = min([r["score"] for r in rows if r["score"] >= t], default=t)
+        key = (err, -(above - below))
+        if best is None or key < best[0]:
+            best = (key, t)
+    return best[1]
+
+
+def contrast(rows: list[dict]) -> float:
+    """壁ありの赤さの平均 − 壁なしの赤さの平均。"""
+    pres = [r["score"] for r in rows if r["present"]]
+    absn = [r["score"] for r in rows if not r["present"]]
+    if not pres:
+        return -1e9
+    return float(np.mean(pres)) - (float(np.mean(absn)) if absn else 0.0)
+
+
+def pick_corner_pose(img, cam: CameraModel, corners: str, truth, edges, downscale: float):
+    """4 隅から求めた姿勢の候補のうち、壁の並びがいちばん合うものを返す。"""
+    pts = [tuple(float(v) / downscale for v in p.split(",")) for p in corners.split(";")]
+    if len(pts) != 4:
+        raise SystemExit("--corners は 4 点 (x,y;x,y;x,y;x,y)")
+    cands = [c for e, c in pose_from_corners(cam, pts, truth.size) if e < 30.0]   # Wide は歪みで 10 px 余り外れる
+    if not cands:
+        raise SystemExit("--corners から姿勢を求められない (順番か座標を確かめること)")
+    best = max(cands, key=lambda c: contrast(score_edges(img, c, edges)))
+    print(f"  4 隅から: 位置 ({best.x_mm / 180:+.2f}, {best.y_mm / 180:+.2f}) セル / 高さ "
+          f"{best.z_mm / 1000:.3f} m / 方位 {best.azimuth_deg:.1f}° / 俯角 {best.pitch_deg:.1f}° / "
+          f"回転 {best.roll_deg:+.1f}° (候補 {len(cands)} 個)")
+    return best
 
 
 def summarize(rows: list[dict], threshold: float) -> list[str]:
@@ -134,11 +171,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--truth", required=True, help="正解の迷路 (FILE と、あれば FILE.json)")
     ap.add_argument("--near", type=float, default=1.5, help="姿勢を合わせるのに使う距離 [m]")
     ap.add_argument("--threshold", type=float, default=None,
-                    help="壁ありとみなす赤さ (既定: 近くの辺から決める)")
+                    help="壁ありとみなす赤さ (既定: 誤りが最少になる値を正解から決める。実験の物差し)")
     ap.add_argument("--downscale", type=float, default=1.0,
                     help="画像をこの分の 1 に縮めて解析する (標準の画像で Wide を再現するなら 1.8)")
     ap.add_argument("--calib", default=None, help="カメラの較正 (K, dist を持つ .npz)")
     ap.add_argument("--no-refine", action="store_true", help="姿勢を合わせない (記録の値のまま)")
+    ap.add_argument("--corners", default=None, metavar="x,y;x,y;x,y;x,y",
+                    help="画像 (全画素の座標) の上の迷路の外周の 4 隅を、周りを回る順に。"
+                         "巻尺の位置が当てにならないとき、これから位置と向きを求める "
+                         "(どの隅が南西かは、壁の並びがいちばん合うものを選ぶ)。1 枚ずつ指定する")
     ap.add_argument("--out-dir", default=None, help="重ねた画像と CSV の書き出し先")
     args = ap.parse_args(argv)
 
@@ -149,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
     all_rows = []
     for shot in args.shots:
         img, cam, rec = load_shot(Path(shot), args.downscale, args.calib)
+        if args.corners:
+            cam = pick_corner_pose(img, cam, args.corners, truth, edges, args.downscale)
         print(f"\n== {rec['image']} ({rec.get('model')}、高さ {rec['height_m']} m / 俯角 "
               f"{rec['pitch_deg']}° / 方位 {rec['azimuth_deg']}° / 位置 {rec['pos']}"
               f"{'' if args.downscale == 1 else f' / 1/{args.downscale} に縮小'})")
@@ -164,7 +207,8 @@ def main(argv: list[str] | None = None) -> int:
         rows = score_edges(img, cam, edges)
         thr = args.threshold if args.threshold is not None else auto_threshold(rows, args.near)
         n_bad = sum((r["score"] >= thr) != r["present"] for r in rows)
-        print(f"  しきい値 {thr:.1f} / 辺 {len(rows)} 本のうち誤り {n_bad} 本")
+        print(f"  しきい値 {thr:.1f}{' (誤りが最少になる値、正解から)' if args.threshold is None else ''}"
+              f" / 辺 {len(rows)} 本のうち誤り {n_bad} 本")
         for line in summarize(rows, thr):
             print("  " + line)
         for r in rows:
