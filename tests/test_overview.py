@@ -117,3 +117,45 @@ def test_overview_report_end_to_end(tmp_path, capsys):
     assert "のうち誤り 0 本" in text
     assert (tmp_path / "out" / "s_000_d2.0_overlay.jpg").exists()
     assert json.loads((tmp_path / "s_000.json").read_text())["pitch_deg"] == 12.4
+
+
+@pytest.mark.parametrize("off", [[-30.0, -30.0, -15.0, -4.0, -5.0, 3.0],
+                                 [20.0, 20.0, 20.0, 5.0, 5.0, 0.0]])
+def test_refine_pose_from_a_hand_measured_start(scene, off):
+    """巻尺 (±3 cm) と傾斜計 (±5°) で測った程度のずれからでも合う (格子の総当たりで、
+    1 セルずれた偽の解に落ちない)。"""
+    maze, truth_cam, img = scene
+    edges = maze_edges(maze)
+    fitted, _ = refine_pose(img, truth_cam.with_offsets(np.array(off)), edges, near_m=1.2)
+    assert abs(fitted.pitch_deg - truth_cam.pitch_deg) < 0.3
+    assert abs(fitted.azimuth_deg - truth_cam.azimuth_deg) < 0.3
+    rows = score_edges(img, fitted, edges)
+    pres = [r["score"] for r in rows if r["present"]]
+    absn = [r["score"] for r in rows if not r["present"]]
+    assert min(pres) > 2 * max(absn)
+
+
+def test_pose_from_corners_recovers_the_camera_up_to_the_square_symmetry():
+    """外周の 4 隅から、迷路の対称で 4 通りの候補が出て、そのうち 1 つが正しい。"""
+    from krilly.perception.overview import pose_from_corners
+
+    truth = CameraModel.nominal("imx708_wide", (4608, 2592), (-8.0, -8.0), 1.0, 51.7, 19.4)
+    truth = truth.with_offsets(np.array([0, 0, 0, 0, 0, -3.7]))
+    half, far = 90.0, 7 * 180.0 + 90.0
+    obj = np.array([[-half, -half, 50], [far, -half, 50], [far, far, 50], [-half, far, 50]])
+    uv, _ = truth.project(obj)
+    base = CameraModel.nominal("imx708_wide", (4608, 2592), (0, 0), 0.5, 0, 10)
+    cands = pose_from_corners(base, [tuple(p) for p in uv[[2, 3, 0, 1]]], 8)  # 北東から
+    assert len(cands) >= 4 and cands[0][0] < 0.5
+    hit = [c for e, c in cands if abs(c.x_mm - truth.x_mm) < 1 and abs(c.y_mm - truth.y_mm) < 1]
+    assert hit and abs(hit[0].pitch_deg - 19.4) < 0.01 and abs(hit[0].roll_deg + 3.7) < 0.01
+
+
+def test_auto_threshold_survives_walls_that_read_zero():
+    from scripts.overview_report import auto_threshold
+
+    rows = [{"score": s, "present": True} for s in (0.0, 8.0, 12.0, 30.0)] + \
+           [{"score": s, "present": False} for s in (0.0, 0.0, 0.0, 1.0)]
+    t = auto_threshold(rows, 1.0)
+    assert 1.0 < t < 8.0
+    assert sum((r["score"] >= t) != r["present"] for r in rows) == 1

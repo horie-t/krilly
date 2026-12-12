@@ -9,7 +9,8 @@ Enter を押すたびに 1 枚撮る。条件 (高さ・俯角・方位・置い
 
 - ``h`` 高さ [m]: **床からレンズまで**
 - ``p`` 俯角 [°]: 水平から下向きを + (真下が 90)
-- ``a`` 方位 [°]: 迷路の東 (+x) から反時計回り (北が 90)。スタートの隅から対角を向くなら 45
+- ``a`` 方位 [°]: 迷路の東 (+x) から反時計回り (北が 90)。スタートの隅から対角を向くなら 45。
+  **大きくすると左へ向く**: 45 から右へ 20° 回せば 25、左へ 20° 回せば 65
 - ``pos`` 置いた位置 [セル]: 迷路の座標 (セル (i, j) の中央が (i, j))。南西の外の角は (-0.5, -0.5)
 
 コマンド::
@@ -25,7 +26,8 @@ Enter を押すたびに 1 枚撮る。条件 (高さ・俯角・方位・置い
 例:
     python -m scripts.overview_shot --out survey/overview/home8 --camera 1 --floor black
     python -m scripts.overview_shot --out survey/overview/t1 --height 0.38 --pitch 15 \\
-        --azimuth 45 --pos -0.6,-0.6 --once        # 1 枚だけ撮って終わる (ssh から)
+        --azimuth 45 --pos=-0.6,-0.6 --once        # 1 枚だけ撮って終わる (ssh から)。
+                                                   # 負の位置は = でつなぐ (--pos -0.6,-0.6 はエラー)
 """
 
 from __future__ import annotations
@@ -154,7 +156,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--height", type=float, default=None, help="床からレンズまで [m]")
     ap.add_argument("--pitch", type=float, default=None, help="俯角 [°] (水平から下向きが +)")
     ap.add_argument("--azimuth", type=float, default=None, help="方位 [°] (迷路の東から反時計回り)")
-    ap.add_argument("--pos", default=None, help="置いた位置 x,y [セル]")
+    ap.add_argument("--pos", default=None,
+                    help="置いた位置 x,y [セル]。負の値は = でつなぐこと (--pos=-8,-8)。"
+                         "空白で区切ると argparse が -8,-8 をオプションと取り違える")
     ap.add_argument("--ev", type=float, default=0.0, help="露出の補正 [段]")
     ap.add_argument("--lens", type=float, default=0.5,
                     help="焦点を固定 [ディオプトリ] (既定 0.5 = 2 m。0 = 無限遠)")
