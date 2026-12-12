@@ -259,16 +259,20 @@ def _batch_scores(red: np.ndarray, cam: CameraModel, samples: np.ndarray,
     inside = front & (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
     vals = _bilinear(red, uv).reshape(-1, n_per)
     ok = inside.reshape(-1, n_per)
-    enough = ok.sum(axis=1) >= 0.5 * n_per
+    n_ok = ok.sum(axis=1)
     med = np.full(len(vals), np.nan)
-    if enough.any():
-        v = np.where(ok[enough], vals[enough], np.nan)
-        med[enough] = np.nanmedian(v, axis=1)
+    full = n_ok == n_per                      # ほとんどの辺はこちら (nanmedian は遅い)
+    if full.any():
+        med[full] = np.median(vals[full], axis=1)
+    part = (n_ok >= 0.5 * n_per) & ~full
+    if part.any():
+        med[part] = np.nanmedian(np.where(ok[part], vals[part], np.nan), axis=1)
     return med
 
 
 def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
-                near_m: float = 1.5, search_deg: float = 12.0) -> tuple[CameraModel, dict]:
+                near_m: float = 1.5, search_deg: float = 12.0,
+                starts: int = 8) -> tuple[CameraModel, dict]:
     """近くの辺 (水平距離 ``near_m`` 以内) に赤さが乗るように姿勢を合わせる。
 
     目的関数 = (壁ありの辺の赤さの平均) − (壁なしの辺の赤さの平均)。
@@ -279,7 +283,7 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
 
     1. 強くぼかした赤さで、方位 × 俯角を ±``search_deg`` の格子で総当たり (位置は巻尺の値)。
        家の予行 (2026-12-05) では三脚の方位が目で合わせて 4〜11° ずれていたので ±12°
-    2. 角度だけ Nelder–Mead
+    2. 上位 ``starts`` 個それぞれから 6 つ全部を Nelder–Mead で詰め、いちばん合うものを選ぶ
     3. ぼかしを弱めながら 6 つ全部 (各段で単体を作り直して 2 回)
 
     戻り値は (合わせた姿勢, 記録)。
@@ -292,6 +296,7 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
     base = redness_map(bgr, spread_px=1)
     n_per = len(edge_samples(pres[0]))
     samples = np.concatenate([edge_samples(e) for e in pres + absn])
+
     n_p = len(pres)
 
     def objective_for(red):
@@ -308,24 +313,31 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
     before = -objective_for(base)(d)
     h = base.shape[0]
     big = max(4.0, h / 100.0)                # 1296 px で 13 px、2592 px で 26 px
-    # 1. 方位 × 俯角の総当たり
+    # 1. 方位 × 俯角の総当たり。上位の何個かを残す (位置が数 cm ずれていると、1 位が
+    #    偽の解のことがある — 2026-12-12 の会場の 16x16 で位置が 70 mm ずれていた)
     red = cv2.GaussianBlur(base, (0, 0), big)
     f = objective_for(red)
     grid = np.arange(-search_deg, search_deg + 1e-9, 0.5)
-    best = (f(d), 0.0, 0.0)
-    for da in grid:
-        for dp in grid:
-            v = f(np.array([0, 0, 0, da, dp, 0.0]))
-            if v < best[0]:
-                best = (v, da, dp)
-    d = np.array([0, 0, 0, best[1], best[2], 0.0])
-    # 2. 角度だけ
-    for sigma, step in ((big, 1.0), (big / 2.0, 0.5)):
-        red = cv2.GaussianBlur(base, (0, 0), sigma)
-        fo = objective_for(red)
-        a, _ = nelder_mead(lambda a: fo(np.concatenate([d[:3], a])), d[3:].copy(),
-                           np.full(3, step))
-        d = np.concatenate([d[:3], a])
+    table = sorted((f(np.array([0, 0, 0, da, dp, 0.0])), float(da), float(dp))
+                   for da in grid for dp in grid)
+    seeds: list[tuple[float, float, float]] = []
+    for v, da, dp in table:
+        if all(max(abs(da - a), abs(dp - b)) >= 1.5 for _, a, b in seeds):
+            seeds.append((v, da, dp))
+        if len(seeds) >= starts:
+            break
+    # 2. 候補ごとに、ぼかしたまま 6 つを動かして詰め、いちばん合うものを選ぶ
+    half_red = cv2.GaussianBlur(base, (0, 0), big / 2.0)
+    f_half = objective_for(half_red)
+    trials = []
+    for _, da, dp in seeds:
+        d0 = np.array([0, 0, 0, da, dp, 0.0])
+        for fo, step in ((f, np.array([40, 40, 20, 1.0, 1.0, 1.0])),
+                         (f_half, np.array([30, 30, 20, 0.7, 0.7, 0.7]))):
+            d0, v = nelder_mead(fo, d0, step)
+        trials.append((v, d0))
+    best_v, d = min(trials, key=lambda t: t[0])
+    best = next(((v, a, b) for (v, a, b), t in zip(seeds, trials) if t[1] is d), seeds[0])
     # 3. 6 つ全部
     for sigma, step in ((big / 2.0, np.array([40, 40, 40, 1.0, 1.0, 1.0])),
                         (6.0 * h / 1296, np.array([20, 20, 20, 0.5, 0.5, 0.5])),

@@ -175,6 +175,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--downscale", type=float, default=1.0,
                     help="画像をこの分の 1 に縮めて解析する (標準の画像で Wide を再現するなら 1.8)")
     ap.add_argument("--calib", default=None, help="カメラの較正 (K, dist を持つ .npz)")
+    ap.add_argument("--search", type=float, default=12.0,
+                    help="姿勢の総当たりの範囲 [±°] (既定 12。初期値が確かなら狭めると速い)")
+    ap.add_argument("--starts", type=int, default=8,
+                    help="総当たりの上位から詰める候補の数 (既定 8)")
     ap.add_argument("--no-refine", action="store_true", help="姿勢を合わせない (記録の値のまま)")
     ap.add_argument("--corners", default=None, metavar="x,y;x,y;x,y;x,y",
                     help="画像 (全画素の座標) の上の迷路の外周の 4 隅を、周りを回る順に。"
@@ -196,7 +200,8 @@ def main(argv: list[str] | None = None) -> int:
               f"{rec['pitch_deg']}° / 方位 {rec['azimuth_deg']}° / 位置 {rec['pos']}"
               f"{'' if args.downscale == 1 else f' / 1/{args.downscale} に縮小'})")
         if not args.no_refine:
-            cam, info = refine_pose(img, cam, edges, near_m=args.near)
+            cam, info = refine_pose(img, cam, edges, near_m=args.near,
+                                    search_deg=args.search, starts=args.starts)
             off = info.get("offsets")
             if off:
                 print("  姿勢の当てはめ: 近くの辺 %d 本 / ずれ x %+.0f y %+.0f z %+.0f mm, 方位 %+.2f° "
