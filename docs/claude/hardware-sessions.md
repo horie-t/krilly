@@ -43,3 +43,18 @@
   - **One spot needed more than torque, and slowing down did not help.** Leaving (8,13) westward, ~80 mm in (the (8,13)/(7,13) boundary), the in-motion peak rotation was 3.06° / 0.76° / **6.35°** at 0.30 m/s and **−5.09°** at 0.24 m/s, against a median of ~0.9° for every other motion; both large ones tripped the 4° watch. The other crossings of the centre line read under 2°, so it is a local defect of that seam, not the seam as a whole. Raising `--max-heading-in-motion` past it was rejected: real wall contacts have measured 5.0 / 5.15 / 6.77°, the same size.
   - **A mid-motion stop broke the recovery's assumption** (#181). `recover_pose` (#113) matches the walls against the motion's *destination* ±1 cell, which was right when every abort came from the post-motion residual. Since #153 stops motions part-way, a 3-cell leg stopped at its start is 2–3 cells short. At 0.30 m/s nothing matched and the run was abandoned (safe); at 0.24 m/s the destination (5,13) — an east–west corridor cell that looks like its neighbours — matched by chance, the machine believed it was 3 cells further west than it was, and only the next motion tripping the watch at once (−6.53°) ended it. Until #181 is fixed, treat a recovery that follows an in-motion stop as untrustworthy.
   - **The button config had not followed the terminal.** The completed `--kval 0x50` run was started by hand, but `run.yaml` still held the trial day's command from 2026-09-26, so the next button press would have run at `0x40` again; it was edited by hand and the launcher restarted (it reads the file once, at start). The procedure is now in `docs/venue-checklist.md` §5, together with the time limit: **the event was 5 minutes and the runs used the default 420 s.**
+
+## 交流会の 16×16 を 0.24 / 0.28 m/s で完走 (2026-12-12)
+
+条件: 会場の傷んだ黒い床、`mazes/venue1212.txt`、EV −2、露光 10 ms (ゲイン 1.2〜1.3、残り 3.6 段)、`--white-tops --fuse --fuse-edges --ahead-check --max-leg-cells 0 --chain-legs 4`、KVAL 0x40。ログは `m7_venue1212_{c,d,e,f}`。
+
+| 走行 | 速度 | 探索 | 最速走行 | 経過 | 後退の揺れ 99% / 最大 [rad/s] | 動作中の回転の最大 |
+|---|---|---|---|---|---|---|
+| c | 0.24 | 142.6 s | 57.3 s | 260 s | 0.27 / 0.47 | 1.48° |
+| d | 0.24 | 143.7 s | 57.5 / 57.4 s | 379 s | 0.31 / 0.70 | 2.71° |
+| e | 0.24 | 143.1 s | 57.4 / 57.4 s | 378 s | 0.31 / 0.84 | 2.25° |
+| f | 0.28 | 137.7 s | 52.8 / 52.8 s | 355 s | 0.50 / 0.95 | 2.76° |
+
+- **余裕が小さいのは 2 つ: 後退の揺れと、横の壁が無い直線。** 0.30 m/s の b は同じ床で後退中に 4.59° 回って止まった (上限 4°)。モーター (最大 381 / 500 step/s)、明るさ、前方の見張り (最大 0.12 / 0.5) には余裕がある。
+- **横の壁が無い直線 4 セルで、横に 22.7 mm ずれた** (e の 1 回目の最速走行、`Eへ4->Sへ1->Eへ2->Nへ4` の `Nへ4`、(14,3) → (14,7))。(14,3)〜(14,6) には左右の壁が無く、走行中の横の融合が 1 回も入らない。廊下の余裕 21.4 mm を超えたが、ずれた右側が開いていたので当たらなかった。同じ動作のほかの 6 回は 5 mm 以内。止まったときの軸角 −1.68° は、5 mm 以内だった回 (−1.65°) と変わらないので、向きだけでは説明できない。
+- 4 走目は始まらない: 1 往復 (復帰 + 最速) が 0.28 m/s で約 108 s、残り 65 s。持ち時間 5 分なら最速走行は 1 本。
