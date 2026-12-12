@@ -28,7 +28,7 @@ from krilly.app.snapshot import save_snapshot
 from krilly.app.run_manager import RunManager, RunPhase
 from krilly.config import load_maze_config
 from krilly.app.motion_fusion import add_fusion_args, motion_fusion_from_args
-from krilly.app.blocked import plan_approach
+from krilly.app.blocked import direction_of, plan_approach
 from krilly.hal.camera import add_camera_args, camera_kwargs
 from krilly.hal.gyro_sampler import GyroSampler
 from krilly.hal.imu import Bno055Imu
@@ -43,10 +43,10 @@ from krilly.localization.grid import (
     apply_cell_offset,
 )
 from krilly.localization.recovery import (
-    CELL_SLIP_MAX_M,
     RECOVERY_MAX_HEADING_RAD,
     CellVerdict,
     recoverable,
+    stopped_cell,
     verify_cell,
     wall_contact,
 )
@@ -690,21 +690,26 @@ def _main() -> int:
                           "(この姿勢から走り出すと壁を倒す)。", touching)
                 return None
             observed = body_walls_to_maze(body_walls, explorer.facing)
+            # **照合の基準は行き先ではなく、止まった所** (#181)。動作は途中で止めるので
+            # (#153)、行き先は何セルも先のことがある。
+            dest = cell
+            cell, gap = stopped_cell(est.pose[:2], heading_rad(explorer.facing),
+                                     lattice.forward_m, lattice.left_m, maze_cfg.cell_pitch_m)
+            log.warning("  止まった所: 推定 (%.2f, %.2f) セル -> %s (格子との食い違い %.0f mm、"
+                        "行き先は %s)", est.pose[0] / maze_cfg.cell_pitch_m,
+                        est.pose[1] / maze_cfg.cell_pitch_m, cell, gap * 1e3, dest)
+            if cell is None or not maze.in_bounds(*cell):
+                log.error("進行中止: 止まった所のセルを決められない (推定と格子が %.0f mm "
+                          "食い違う)。", gap * 1e3)
+                return None
+            travel = direction_of(heading_rad(explorer.facing) + motion.axis_k * math.pi / 2)
             verdict = verify_cell(maze, cell, travel, observed,
                                   known_edges=explorer.observed)
             if not verdict.ok and verdict.unverifiable:
-                # **探索中は地図が未完成なので、照合材料が無いのが普通。** そこで
-                # 1 セルずれだけは別の証拠で排除する: 進行方向の残差が小さければ
-                # 180mm も余計に進んでいないので、居るセルは思っているとおり。
-                along = abs(motion.residual()[0])
-                if along <= CELL_SLIP_MAX_M:
-                    verdict = CellVerdict(cell, 0,
-                                          f"照合できないが進行方向の残差が {along*1e3:.1f}mm "
-                                          f"なので 1 セルずれは無い")
-                else:
-                    log.error("進行中止: 居るセルを確定できず、進行方向の残差も "
-                              "%.1fmm ある (1 セルずれを排除できない)。", along * 1e3)
-                    return None
+                # **探索中は地図が未完成なので、照合材料が無いのが普通。** 推定位置と格子の
+                # 測定が合っている (stopped_cell が通った) ので、1 セルずれは無いとみなす。
+                verdict = CellVerdict(cell, 0, f"照合できないが推定と格子の食い違いが "
+                                               f"{gap * 1e3:.0f}mm なので 1 セルずれは無い")
             if not verdict.ok:
                 log.error("進行中止: 居るセルを確定できない (%s)。", verdict.reason)
                 return None
@@ -742,6 +747,17 @@ def _main() -> int:
                         yaw.segments, yaw.total_length_px,
                         "測れず" if off.forward_m is None else f"{off.forward_m*1e3:+.1f}mm",
                         "測れず" if off.left_m is None else f"{off.left_m*1e3:+.1f}mm")
+            # **走り出す前に、その場で向きと位置を中央へ直す** (#181)。傾いたまま次の動作を
+            # 始めると、見張り (#153) が残りの傾きに反応してすぐ止める (2026-12-12 の会場:
+            # 7.6° 傾いたまま始めて 0.2 s で停止)。向き -> 前後 -> 左右の順。
+            for name, start in (("向き", lambda: motion.start_turn(0.0)),
+                                ("前後", lambda: motion.start_move(0.0, 0)),
+                                ("左右", lambda: motion.start_move(0.0, 1))):
+                start()
+                if run_primitive(f"{here} の中央へ ({name})", args.timeout) is not None:
+                    log.error("進行中止: 回復の後、セルの中央へ戻れなかった (%s)。", name)
+                    snapshot("recenter")
+                    return None
             return here
 
         def turn_to(facing: Direction, target: Direction) -> Direction:
@@ -806,13 +822,14 @@ def _main() -> int:
                     stops += 1
                     continue
                 stops += 1
+                if recovered_cell[0] is not None:
+                    # 途中で止まって回復した (#181): 進んだことにせず、居る所から引き直す
+                    log.warning("  探索の現在セルを %s に置き直して続ける (行き先は %s だった)",
+                                recovered_cell[0], steps[-1].to_cell)
+                    explorer.relocate(recovered_cell[0])
+                    continue
                 for step in steps:
                     explorer.advance(step)
-                if recovered_cell[0] is not None and recovered_cell[0] != explorer.cell:
-                    # 回復でセルが ±1 訂正された。explorer を実際の位置へ合わせる
-                    log.warning("  探索の現在セルを %s -> %s に訂正",
-                                explorer.cell, recovered_cell[0])
-                    explorer.relocate(recovered_cell[0])
             log.error("探索が %d 手で終わらなかった", args.max_steps)
             return None
 
@@ -842,7 +859,8 @@ def _main() -> int:
                 if isinstance(result, tuple):
                     cell = result[0]
                     break
-                # 前方の境目に壁で止めた (#188)。result = [止まったセル]
+                # 前方の境目に壁で止めた (#188) か、途中で止まって回復した (#181)。
+                # result = [止まったセル]
                 cell = result[0]
                 legs = manager.replan(cell, facing)
                 if legs is None:
@@ -903,7 +921,9 @@ def _main() -> int:
                     return None if here is None else [here]
                 if len(chunk) > 1:
                     log.info("  止まらずに曲がった回数 %d", motion.corners)
-                cell = recovered_cell[0] or dest
+                if recovered_cell[0] is not None:
+                    return [recovered_cell[0]]      # 回復した所から引き直す (#181)
+                cell = dest
             return (cell, facing)
 
         # -- 状態機械を回す -----------------------------------------------------

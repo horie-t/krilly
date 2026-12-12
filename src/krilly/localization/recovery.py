@@ -167,6 +167,35 @@ def verify_cell(maze: Maze, believed: tuple[int, int], travel: Direction,
                        + " / ".join(str(c) for _, c in hits))
 
 
+#: 止まった所のセルを決めるとき、推定位置と格子の測定の食い違いをここまで許す [m] (#181)。
+#: 格子の位相は 1 ピッチ (180 mm) で折り返すので、食い違いの最大は 90 mm。その手前で諦める。
+STOPPED_CELL_TOL_M = 0.060
+
+
+def stopped_cell(pose_xy: tuple[float, float], facing_rad: float,
+                 forward_m: float | None, left_m: float | None,
+                 pitch_m: float = 0.180) -> tuple[tuple[int, int] | None, float]:
+    """動作の**途中で**止めたとき、いま居るセルを推定位置と格子の測定から決める (#181)。
+
+    行き先のセルを「思っていたセル」にすると、何セルも手前で止まったときに壁の並びが
+    偶然同じ行き先と一致してしまう (2026-12-12 の会場の 16x16: (5,6) で止まったのに
+    行き先 (8,4) と一致し、そのまま走り出して壁に当たった。どちらも南と西に壁)。
+
+    格子から測ったセル内の位置 (機体の前 / 左、測れない軸は None) を推定位置から引くと、
+    セルの中央になるはず。戻り値は (セル, 食い違い [m])。食い違いが
+    :data:`STOPPED_CELL_TOL_M` を超えればセルは None。境目で止まっても、どちらの側に
+    居るかは格子の測定が決める。測れない軸は推定だけが頼りなので、推定がセルの中央から
+    離れているほど食い違いが大きく出て、境目の近くでは諦める。
+    """
+    f, l = forward_m or 0.0, left_m or 0.0
+    c, s = math.cos(facing_rad), math.sin(facing_rad)
+    cx = pose_xy[0] - (f * c - l * s)
+    cy = pose_xy[1] - (f * s + l * c)
+    cell = (round(cx / pitch_m), round(cy / pitch_m))
+    err = max(abs(cx - cell[0] * pitch_m), abs(cy - cell[1] * pitch_m))
+    return (cell if err <= STOPPED_CELL_TOL_M else None), err
+
+
 def recoverable(residual_rad: float, yaw_spread_rad: float | None) -> str | None:
     """回復を試みてよいか。駄目なら理由を返す (よければ None)。
 
