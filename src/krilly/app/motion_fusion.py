@@ -138,9 +138,18 @@ class MotionFusion:
         self._leg_axis: int | None = None     # 今の脚の主軸 (縁の上限を脚ごとに数え直す)
         self.current = FusionSummary()
         self.total = FusionSummary()
+        # 前方の見張りも、止まって読む判定と同じ色を見る (--white-tops、#125)。赤だけだと
+        # ゴールの白い壁の手前で止まらない (2026-12-12 の会場で衝突)
+        white = getattr(getattr(detector, "cfg", None), "white_yellow", None)
+        ahead_cfg = None
+        if ahead is not None and white is not None:
+            from krilly.perception.ahead import AheadConfig
+
+            ahead_cfg = AheadConfig(white=white)
+            log.info("前方の見張りは白/黄の壁上面も見る (#188, #125)")
         probe = ProbeConfig(focal_px=focal_px(), yaw=yaw_cfg, do_yaw=yaw_every > 0,
                             do_tilt=False, do_edges=config.use_edges, post_top=post_top,
-                            do_ahead=ahead is not None)
+                            do_ahead=ahead is not None, ahead=ahead_cfg)
         #: 前方の境目の見張り (#188、``app.ahead_watch.AheadWatch``)
         self.ahead = ahead
         factory = logger_factory or FrameLogger

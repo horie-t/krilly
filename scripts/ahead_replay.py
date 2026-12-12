@@ -13,7 +13,8 @@
   誤検出。途中で止まった動作は ``PREFIX@動作名|動作名`` で除く。
 - 比べる構成 (``--variants``): ``old`` = 旧い機体範囲 (``axis_yaw.CALIBRATED_ROBOT_RECT``)
   ・横ずれで動かさない、``rect`` = 今の機体範囲・横ずれで動かさない (PR #211 の状態)、
-  ``lane`` = 今の機体範囲・横ずれに合わせて数える範囲を動かす (今の ``AheadWatch``)。
+  ``lane`` = 今の機体範囲・横ずれに合わせて数える範囲を動かす (今の ``AheadWatch``)、
+  ``white`` = ``lane`` に白・黄の壁上面を足す (``--white-tops`` のとき、黒い床専用)。
 
 例:
     python -m scripts.ahead_replay survey/m7/chain4_c survey/m7/paper_v0.50
@@ -36,12 +37,14 @@ import numpy as np
 from krilly.app.ahead_watch import AheadWatchConfig
 from krilly.perception.ahead import AheadConfig, ahead_profiles, boundary_fraction
 from krilly.perception.axis_yaw import CALIBRATED_ROBOT_RECT
+from krilly.perception.wall_detect import CALIBRATED_WHITE_YELLOW
 
 #: 構成名 -> (機体範囲の設定, 横ずれで数える範囲を動かすか)
 VARIANTS = {
     "old": (AheadConfig(robot_rect=CALIBRATED_ROBOT_RECT), False),
     "rect": (AheadConfig(), False),
     "lane": (AheadConfig(), True),
+    "white": (AheadConfig(white=CALIBRATED_WHITE_YELLOW), True),
 }
 AXIS_NAME = {0: "前", 2: "後", 1: "左", -1: "右"}
 
@@ -114,14 +117,14 @@ def replay(prefix: str, exclude: set[str], variants: list[str],
         profs = {}
         for name in variants:
             cfg, _ = VARIANTS[name]
-            key = id(cfg.robot_rect)
-            profs.setdefault(key, ahead_profiles(img, config=cfg))
+            if id(cfg) not in profs:
+                profs[id(cfg)] = ahead_profiles(img, config=cfg)
         for b in bs:
             row = {"run": run, "saved": f["saved"], "label": r["label"], "axis_k": k,
                    "b_m": b, "lane_m": lane, "chained": "->" in r["label"]}
             for name in variants:
                 cfg, use_lane = VARIANTS[name]
-                row[name] = boundary_fraction(profs[id(cfg.robot_rect)], k, b, cfg,
+                row[name] = boundary_fraction(profs[id(cfg)], k, b, cfg,
                                               lane_m=lane if use_lane else 0.0)
             out.append(row)
     return out
@@ -159,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("runs", nargs="+", metavar="PREFIX[@動作名|動作名]",
                     help="--frame-log の前置き。@ の後ろは除く動作 (途中で止まった動作)")
     ap.add_argument("--variants", default="old,rect,lane",
-                    help="比べる構成 (old / rect / lane をカンマ区切り、既定 全部)")
+                    help="比べる構成 (old / rect / lane / white をカンマ区切り、既定 old,rect,lane)")
     ap.add_argument("--csv", default=None, help="(フレーム, 境目) ごとの行を書き出す")
     ap.add_argument("--top", type=int, default=0, help="最後の構成で値の高い行をこれだけ出す")
     args = ap.parse_args(argv)

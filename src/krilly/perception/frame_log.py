@@ -110,6 +110,8 @@ class ProbeConfig:
     post_top: str = "auto"
     #: 前方の境目の見張り用に、行・列ごとの赤の数を作るか (#188)。
     do_ahead: bool = False
+    #: その設定 (``perception.ahead.AheadConfig``、None なら既定 = 赤だけ)。
+    ahead: object | None = None
 
 
 def probe_frame(bgr: np.ndarray, detector: WallDetector, cfg: ProbeConfig) -> dict:
@@ -159,7 +161,7 @@ def probe_frame(bgr: np.ndarray, detector: WallDetector, cfg: ProbeConfig) -> di
 
         t5 = time.perf_counter()
         # 帯のずれは渡さない: 横ずれは AheadWatch が推定から数える範囲を動かす (二重にずらさない)
-        row["ahead_profiles"] = ahead_profiles(bgr)
+        row["ahead_profiles"] = ahead_profiles(bgr, config=cfg.ahead)
         row["t_ahead_ms"] = (time.perf_counter() - t5) * 1000.0
 
     for k in ("roll_deg", "pitch_deg", "roll_resid_deg", "pitch_resid_deg"):
