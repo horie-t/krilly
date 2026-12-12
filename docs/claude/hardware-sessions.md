@@ -43,3 +43,41 @@
   - **One spot needed more than torque, and slowing down did not help.** Leaving (8,13) westward, ~80 mm in (the (8,13)/(7,13) boundary), the in-motion peak rotation was 3.06° / 0.76° / **6.35°** at 0.30 m/s and **−5.09°** at 0.24 m/s, against a median of ~0.9° for every other motion; both large ones tripped the 4° watch. The other crossings of the centre line read under 2°, so it is a local defect of that seam, not the seam as a whole. Raising `--max-heading-in-motion` past it was rejected: real wall contacts have measured 5.0 / 5.15 / 6.77°, the same size.
   - **A mid-motion stop broke the recovery's assumption** (#181). `recover_pose` (#113) matches the walls against the motion's *destination* ±1 cell, which was right when every abort came from the post-motion residual. Since #153 stops motions part-way, a 3-cell leg stopped at its start is 2–3 cells short. At 0.30 m/s nothing matched and the run was abandoned (safe); at 0.24 m/s the destination (5,13) — an east–west corridor cell that looks like its neighbours — matched by chance, the machine believed it was 3 cells further west than it was, and only the next motion tripping the watch at once (−6.53°) ended it. Until #181 is fixed, treat a recovery that follows an in-motion stop as untrustworthy.
   - **The button config had not followed the terminal.** The completed `--kval 0x50` run was started by hand, but `run.yaml` still held the trial day's command from 2026-09-26, so the next button press would have run at `0x40` again; it was edited by hand and the launcher restarted (it reads the file once, at start). The procedure is now in `docs/venue-checklist.md` §5, together with the time limit: **the event was 5 minutes and the runs used the default 420 s.**
+
+## 交流会の 16×16 を 0.24 / 0.28 m/s で完走 (2026-12-12)
+
+条件: 会場の傷んだ黒い床、`mazes/venue1212.txt`、EV −2、露光 10 ms (ゲイン 1.2〜1.3、残り 3.6 段)、`--white-tops --fuse --fuse-edges --ahead-check --max-leg-cells 0 --chain-legs 4`、KVAL 0x40。ログは `m7_venue1212_{c,d,e,f}`。
+
+| 走行 | 速度 | 探索 | 最速走行 | 経過 | 後退の揺れ 99% / 最大 [rad/s] | 動作中の回転の最大 |
+|---|---|---|---|---|---|---|
+| c | 0.24 | 142.6 s | 57.3 s | 260 s | 0.27 / 0.47 | 1.48° |
+| d | 0.24 | 143.7 s | 57.5 / 57.4 s | 379 s | 0.31 / 0.70 | 2.71° |
+| e | 0.24 | 143.1 s | 57.4 / 57.4 s | 378 s | 0.31 / 0.84 | 2.25° |
+| f | 0.28 | 137.7 s | 52.8 / 52.8 s | 355 s | 0.50 / 0.95 | 2.76° |
+
+- **余裕が小さいのは 2 つ: 後退の揺れと、横の壁が無い直線。** 0.30 m/s の b は同じ床で後退中に 4.59° 回って止まった (上限 4°)。モーター (最大 381 / 500 step/s)、明るさ、前方の見張り (最大 0.12 / 0.5) には余裕がある。
+- **横の壁が無い直線 4 セルで、横に 22.7 mm ずれた** (e の 1 回目の最速走行、`Eへ4->Sへ1->Eへ2->Nへ4` の `Nへ4`、(14,3) → (14,7))。(14,3)〜(14,6) には左右の壁が無く、走行中の横の融合が 1 回も入らない。廊下の余裕 21.4 mm を超えたが、ずれた右側が開いていたので当たらなかった。同じ動作のほかの 6 回は 5 mm 以内。止まったときの軸角 −1.68° は、5 mm 以内だった回 (−1.65°) と変わらないので、向きだけでは説明できない。
+- 4 走目は始まらない: 1 往復 (復帰 + 最速) が 0.28 m/s で約 108 s、残り 65 s。持ち時間 5 分なら最速走行は 1 本。
+- **繋ぐ区間を増やす効果は小さく、停止の場所しだい** (同じ日、g = 0.28 m/s・5 区間で最速 52.0 / 52.1 s、h = 0.26 m/s・6 区間で 53.9 / 53.8 s、どちらも完走)。この経路 (30 区間) の最速走行の動作数は 4 / 5 / 6 / 8 / 10 区間で 9 / 8 / 8 / 6 / 5。停止 1 回の節約は約 0.75 s (f → g)。止まったときの横ずれの中央値は 4 / 5 / 6 区間で 2.4 / 3.6 / 5.1 mm と育つ (最大 22.7 / 7.2 / 9.6)、進行方向は育たない。
+- 8 mm を超えた横ずれは 2 回とも (14,7) の停止 (横の壁が無い `Nへ4` の後)。4・6 区間ではちょうどここで止まって直る。**8・10 区間では止まらずに (15,7) へ曲がるので、ずれがそのまま外周の東の壁への余裕 (21.4 mm) を食う。**
+
+## 大会迷路 31 面での速度と区間数の比較 (2026-12-12、計算)
+
+会場の実測 (c〜h) に合わせた式 — 動作 = セル × 0.18 / v + 角 × 0.08 s + 0.39 s、動作の間 0.55 s (0.24 m/s、残差 0.04 s/動作、会場 0.26・6 区間は式 53.3 / 実測 53.9 s) — を `mazes/contest/` に当てはめた。探索は 1 停止 1.82 s (0.26 m/s)、停止数はシミュレーション × 77/68 (会場の実機との比)。脚の長さは無制限。
+
+| 最速走行の中央値 [s] | 4 区間 | 5 | 6 | 8 | 10 |
+|---|---|---|---|---|---|
+| 0.24 m/s | 64.9 | 64.9 | 63.1 | 62.3 | 62.3 |
+| 0.26 m/s | 61.8 | 61.8 | 60.1 | 59.2 | 59.2 |
+| 0.28 m/s | 59.3 | 59.3 | 57.6 | 56.7 | 56.7 |
+
+- **6 区間でほぼ頭打ち** (6 → 8 は 0.9 s、8 → 10 は 0)。速度は 0.02 m/s で約 2.5〜3 s。→ 推奨 **0.26 m/s・6 区間**。
+- **横の壁が無い直線の直後に止まらず曲がる所は、大会迷路ではまれ** (3 セル以上で 31 面中 2 面 = 2019・2021、2 セル以上でも 3 面)。会場の (14,7) のような場所は例外で、区間数はこの点では決まらない。後退は往復で中央 36 セル (会場 30)。
+- **持ち時間 5 分では探索が律速**: 探索の中央値 151 s (四分位 127〜191、最大 293)。最速走行に 1 本も出られない面が、安全率 1.2 で 16、1.1 で 13、1.05 で 12 面 (0.26・6 区間)。7 分なら 4 / 2 / 2 面。速度や区間数より、**安全率を 1.1 にする** (`--time-margin 1.1`) か探索を短くする方が効く。
+
+## i: 0.26 m/s・8 区間、回復が実機で働いた (2026-12-12)
+
+- **完走、最速 56.3 s (途中で回復 1 回) / 52.3 s。** 停止の節約は見積もりどおり (h の 6 区間 53.8 s → 52.3 s)。6〜8 区間を繋いだ 12 動作 (途中で止めた 1 本を除く) の終わりのずれは最大 6.0 mm、動作中の回転は最大 2.24° で、区間を増やしたことによる悪化は見えない。(14,7) は 2 回とも止まらずに通過し、横は 7 mm 前後。
+- **途中停止の原因は区間数ではなく後退の揺れ** (#209): `Eへ4->Sへ1->…` の (12,4) → (12,3) で 6.56°。直前のカメラの左右は 2〜4 mm (真ん中) なので壁には当たっていない。4 区間でも同じ所を同じ速さで通る。
+- **#181 の修正が働いた**: 行き先 (10,11) に対して、止まった所を (12,3) と判断 (推定 (11.96, 3.14)、食い違い 15 mm)。向き → 前後 → 左右の順に約 1.2 s で中央へ戻り、引き直した 19 区間でゴールした。代償は約 4 s。前の手順なら (10,11) の壁と照合していた。
+- 途中停止のあったセッション: 0.24 m/s 0/3、0.26 m/s 1/2、0.28 m/s 0/2、0.30 m/s 2/2。回数が少なく、0.24〜0.28 の差は言えない。
