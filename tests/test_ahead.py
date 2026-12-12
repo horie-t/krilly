@@ -140,3 +140,51 @@ def test_a_wall_across_the_path_is_read_whatever_the_lane_offset(axis_k, lane_mm
     img[int(y - 10):int(y + 10), :] = RED
     frac = boundary_fraction(ahead_profiles(img), axis_k, 0.150, lane_m=lane_mm / 1000.0)
     assert frac == pytest.approx(1.0)
+
+
+# --- 白い壁上面 (#125、2026-12-12 の会場でゴールの白い壁に衝突) ------------------
+@pytest.mark.parametrize("axis_k", [0, 2, 1, -1])
+def test_white_wall_is_seen_only_with_white_tops(axis_k):
+    from krilly.perception.ahead import AheadConfig
+    from krilly.perception.wall_detect import CALIBRATED_WHITE_YELLOW
+
+    img = np.full((H, W, 3), 30, np.uint8)
+    if axis_k in (0, 2):
+        y = G.cell_center[1] + (-1 if axis_k == 0 else 1) * 120.0 * G.px_per_mm_y
+        img[int(y - 10):int(y + 10), :] = (230, 230, 230)
+    else:
+        x = G.cell_center[0] + (-1 if axis_k == 1 else 1) * 120.0 * G.px_per_mm_x
+        img[:, int(x - 10):int(x + 10)] = (230, 230, 230)
+    cfg = AheadConfig(white=CALIBRATED_WHITE_YELLOW)
+    assert boundary_fraction(ahead_profiles(img), axis_k, 0.120) == pytest.approx(0.0)
+    assert boundary_fraction(ahead_profiles(img, config=cfg), axis_k, 0.120) > 0.9
+
+
+def test_a_broad_bright_wall_face_is_not_a_white_top():
+    """壁の白い側面のような幅の広い明るい面は、上面と数えない (トップハット)。"""
+    from krilly.perception.ahead import AheadConfig
+    from krilly.perception.wall_detect import CALIBRATED_WHITE_YELLOW
+
+    img = np.full((H, W, 3), 30, np.uint8)
+    y = G.cell_center[1] - 120.0 * G.px_per_mm_y
+    img[int(y - 40):int(y + 40), :] = (200, 200, 200)
+    prof = ahead_profiles(img, config=AheadConfig(white=CALIBRATED_WHITE_YELLOW))
+    assert boundary_fraction(prof, 0, 0.120) < 0.1
+
+
+def test_motion_fusion_follows_the_detectors_white_tops():
+    from krilly.app.motion_fusion import MotionFusion
+    from krilly.localization.delayed_fusion import FusionConfig
+    from krilly.localization.estimator import DeadReckoning
+    from krilly.perception.wall_detect import WallDetector, calibrated_config
+
+    seen = []
+
+    class FakeLogger:
+        def __init__(self, *a, **k):
+            seen.extend(v for v in (*a, *k.values()) if hasattr(v, "do_ahead"))
+
+    for white in (False, True):
+        MotionFusion(None, WallDetector(calibrated_config(white_tops=white)), DeadReckoning(),
+                     FusionConfig(), ahead=AheadWatch(), logger_factory=FakeLogger)
+    assert seen[0].ahead is None and seen[1].ahead.white is not None

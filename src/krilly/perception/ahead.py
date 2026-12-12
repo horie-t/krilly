@@ -27,7 +27,12 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from krilly.perception.red_wall import RedDetectorConfig, red_mask
+from krilly.perception.red_wall import (
+    RedDetectorConfig,
+    WhiteYellowConfig,
+    red_mask,
+    white_yellow_mask,
+)
 from krilly.perception.wall_detect import (
     BACK,
     CALIBRATED_BANDS,
@@ -65,6 +70,9 @@ class AheadConfig:
     min_visible: float = 0.25
     #: 数えない機体の範囲。
     robot_rect: Roi = AHEAD_ROBOT_RECT
+    #: 白・黄の壁上面も数える (始点・終点の周り、#125。**黒い床専用**)。None なら赤だけ。
+    #: 止まって読む :class:`WallDetector` と同じ設定を渡すこと (``--white-tops``)。
+    white: WhiteYellowConfig | None = None
     #: 横に数える範囲を塊に分ける幅 [px] (横ずれに合わせて範囲を動かす単位、約 5 mm)。
     block_px: int = 8
     #: 横ずれに合わせて範囲を動かせる量 [mm]。``AheadWatchConfig.max_lane_offset_m``
@@ -163,6 +171,15 @@ def ahead_profiles(bgr: np.ndarray, shifts_px: dict[str, int] | None = None,
     red, vis = _red_and_visible(bgr, 0, 0, cfg)
     red_c, vis_c = red[:, xa:xb], vis[:, xa:xb]                    # 前後に進むとき (行)
     red_r, vis_r = red[ya:yb, :], vis[ya:yb, :]                    # 左右に進むとき (列)
+    if cfg.white is not None:
+        # 白は帯に**直交する**向きのトップハットで読む (#125) ので、帯の向きごとに作る。
+        # 境目の帯は、前後に進むとき横長・左右に進むとき縦長
+        # 帯に**沿った**向きは 4 画素おきで足りる (16.6 -> 13.2 ms/枚、Pi 5。赤だけなら 8.6)
+        st = 4
+        wc = white_yellow_mask(np.ascontiguousarray(bgr[:, xa:xb:st]), cfg.white, False) > 0
+        wr = white_yellow_mask(np.ascontiguousarray(bgr[ya:yb:st, :]), cfg.white, True) > 0
+        red_c = red_c | np.repeat(wc, st, axis=1)[:, :xb - xa]
+        red_r = red_r | np.repeat(wr, st, axis=0)[:yb - ya, :]
     rc = _block_sum(red_c & vis_c, bp, axis=1)      # (行, 塊)
     vc = _block_sum(vis_c, bp, axis=1)
     rr = _block_sum(red_r & vis_r, bp, axis=0)      # (塊, 列)
