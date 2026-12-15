@@ -15,6 +15,12 @@
 視線との角度: 0° に近い辺は視線に沿って延びる (長く写る)、90° に近い辺は視線に直交する
 (壁の上面の幅 12 mm が奥行き方向につぶれて細く写る、いちばん読みにくい)。
 
+迷路を知らずに姿勢を合わせる (``--blind``、#194) と、走行で実際にできることの成績になる。
+初期値はロボットが知っている程度 (位置 ±数 cm、角度 ±数度) に近いこと:
+
+    python -m scripts.overview_report survey/overview/v1212_std_001_fix.json \
+        --truth mazes/venue1212_cam.txt --blind --search 3 --starts 4 --downscale 2
+
 例:
     python -m scripts.overview_report survey/overview/home8_000.json --truth mazes/home8.txt
     python -m scripts.overview_report survey/overview/v1212_0*.json --truth mazes/v1212.txt \\
@@ -34,6 +40,7 @@ import numpy as np
 
 from krilly.perception.overview import (
     CameraModel,
+    blind_targets,
     maze_edges,
     pose_from_corners,
     refine_pose,
@@ -180,6 +187,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--starts", type=int, default=8,
                     help="総当たりの上位から詰める候補の数 (既定 8)")
     ap.add_argument("--no-refine", action="store_true", help="姿勢を合わせない (記録の値のまま)")
+    ap.add_argument("--blind", action="store_true",
+                    help="正解の迷路を使わずに姿勢を合わせる (#194): 格子の全辺と外周だけを手がかりにし、"
+                         "位置は --pos-limit までしか動かさない。正解は読みの採点にだけ使う")
+    ap.add_argument("--pos-limit", type=float, default=40.0,
+                    help="--blind で位置を初期値から動かす上限 [mm] (既定 40。格子は 180 mm ごとに同じ形)")
+    ap.add_argument("--step", type=float, default=None,
+                    help="線に沿って赤さを拾う間隔 [mm] (既定 4、--blind では 12)")
     ap.add_argument("--corners", default=None, metavar="x,y;x,y;x,y;x,y",
                     help="画像 (全画素の座標) の上の迷路の外周の 4 隅を、周りを回る順に。"
                          "巻尺の位置が当てにならないとき、これから位置と向きを求める "
@@ -200,8 +214,15 @@ def main(argv: list[str] | None = None) -> int:
               f"{rec['pitch_deg']}° / 方位 {rec['azimuth_deg']}° / 位置 {rec['pos']}"
               f"{'' if args.downscale == 1 else f' / 1/{args.downscale} に縮小'})")
         if not args.no_refine:
-            cam, info = refine_pose(img, cam, edges, near_m=args.near,
-                                    search_deg=args.search, starts=args.starts)
+            if args.blind:
+                cam, info = refine_pose(img, cam, blind_targets(truth.size), near_m=1e9,
+                                        search_deg=args.search, starts=args.starts,
+                                        pos_limit_mm=args.pos_limit,
+                                        sample_step_mm=args.step or 12.0)
+            else:
+                kw = {} if args.step is None else {"sample_step_mm": args.step}
+                cam, info = refine_pose(img, cam, edges, near_m=args.near,
+                                        search_deg=args.search, starts=args.starts, **kw)
             off = info.get("offsets")
             if off:
                 print("  姿勢の当てはめ: 近くの辺 %d 本 / ずれ x %+.0f y %+.0f z %+.0f mm, 方位 %+.2f° "

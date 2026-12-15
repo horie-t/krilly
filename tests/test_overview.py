@@ -9,6 +9,8 @@ import pytest
 from krilly.perception.overview import (
     WALL_TOP_Z_MM,
     CameraModel,
+    FloorLine,
+    blind_targets,
     edge_geometry,
     maze_edges,
     refine_pose,
@@ -159,3 +161,43 @@ def test_auto_threshold_survives_walls_that_read_zero():
     t = auto_threshold(rows, 1.0)
     assert 1.0 < t < 8.0
     assert sum((r["score"] >= t) != r["present"] for r in rows) == 1
+
+
+def test_blind_targets_are_every_lattice_edge_plus_cell_centre_lines():
+    """迷路を知らない当てはめの辺の組 (#194): 格子の全辺 (外周は重み付き) が壁あり側、
+    セルの中央の線が壁なし側。"""
+    n, w = 8, 4
+    t = blind_targets(n, outer_weight=w)
+    pres = [e for e in t if e.present]
+    floor = [e for e in t if isinstance(e, FloorLine)]
+    assert len(pres) == 2 * n * (n - 1) + 4 * n * w
+    assert sum(e.outer for e in pres) == 4 * n * w
+    assert len(floor) == 2 * n * n and not any(e.present for e in floor)
+    # セルの中央の線は格子の線から半セル離れている (壁の上面が乗らない)
+    assert all(abs(c % 180.0) < 1e-9 for e in floor for c in e.midpoint())
+
+
+def test_refine_pose_without_the_maze(scene):
+    """正解の迷路を使わず、格子と外周だけで姿勢を合わせても、遠くの壁まで読める (#194)。"""
+    maze, truth_cam, img = scene
+    start = truth_cam.with_offsets(np.array([12.0, -15.0, 8.0, 1.5, -1.2, 0.8]))
+    fitted, _ = refine_pose(img, start, blind_targets(maze.size), near_m=99.0,
+                            search_deg=3.0, starts=2, pos_limit_mm=40.0, sample_step_mm=12.0)
+    assert abs(fitted.pitch_deg - truth_cam.pitch_deg) < 0.15
+    assert abs(fitted.azimuth_deg - truth_cam.azimuth_deg) < 0.3
+    rows = score_edges(img, fitted, maze_edges(maze))
+    pres = [r["score"] for r in rows if r["present"]]
+    absn = [r["score"] for r in rows if not r["present"]]
+    assert min(pres) > 2 * max(absn)
+
+
+def test_pos_limit_keeps_the_position_near_the_start(scene):
+    """``pos_limit_mm`` で水平の位置は初期値から ±その値までしか動かない (格子の周期で
+    1 セル先に落ちるのを防ぐ、#194)。"""
+    maze, truth_cam, img = scene
+    start = truth_cam.with_offsets(np.array([30.0, -30.0, 0.0, 0.0, 0.0, 0.0]))
+    fitted, info = refine_pose(img, start, blind_targets(maze.size), near_m=99.0,
+                               search_deg=1.0, starts=1, pos_limit_mm=5.0, sample_step_mm=12.0)
+    assert abs(fitted.x_mm - start.x_mm) <= 5.0 + 1e-6
+    assert abs(fitted.y_mm - start.y_mm) <= 5.0 + 1e-6
+    assert max(abs(v) for v in info["offsets"][:2]) <= 5.0 + 1e-6
