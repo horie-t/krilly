@@ -142,12 +142,49 @@ def maze_edges(maze: Maze, observed=None) -> list[Edge]:
     return out
 
 
-def edge_samples(edge: Edge, across_mm: float = 0.0) -> np.ndarray:
+@dataclass(frozen=True)
+class FloorLine:
+    """セルの中央を通る線 (``Edge`` と同じ形で使える)。壁の上面は格子の線の上にしか無い
+    ので、ここには**どの迷路でも**壁が無い (迷路を知らない当てはめの「壁なし」の側、#194)。"""
+
+    center: tuple[float, float]
+    horizontal: bool
+    present: bool = False
+    outer: bool = False
+
+    def midpoint(self) -> tuple[float, float]:
+        return self.center
+
+    def along(self) -> tuple[float, float]:
+        return (1.0, 0.0) if self.horizontal else (0.0, 1.0)
+
+
+def blind_targets(size: int, outer_weight: int = 4) -> list:
+    """迷路を知らずに姿勢を合わせるための辺の組 (#194)。
+
+    - 壁ありの側: **格子のすべての辺** (内側の辺は壁が有っても無くてもよい — 壁の上面は
+      格子の線の上にしか無いので、合っていれば赤さが線に乗り、ずれれば床に落ちる)。
+      外周の辺は必ず壁なので ``outer_weight`` 回数える (格子は周期的で、外周が無いと
+      1 セルずれた所でも合う)
+    - 壁なしの側: 各セルの中央を通る東西・南北の線 (:class:`FloorLine`)
+    """
+    walls = Maze(size)            # 外周だけ壁
+    out: list = []
+    for e in maze_edges(walls):
+        e = replace(e, present=True)
+        out += [e] * (outer_weight if e.outer else 1)
+    out += [FloorLine((x * PITCH_MM, y * PITCH_MM), h)
+            for x in range(size) for y in range(size) for h in (True, False)]
+    return out
+
+
+def edge_samples(edge: Edge, across_mm: float = 0.0,
+                 step_mm: float = SAMPLE_STEP_MM) -> np.ndarray:
     """壁の上面の中心線 (から ``across_mm`` ずらした線) の上の点 (N, 3) [mm]。"""
     mx, my = edge.midpoint()
     ax, ay = edge.along()
     nx, ny = -ay, ax
-    t = np.arange(-SAMPLE_HALF_MM, SAMPLE_HALF_MM + 1e-6, SAMPLE_STEP_MM)
+    t = np.arange(-SAMPLE_HALF_MM, SAMPLE_HALF_MM + 1e-6, step_mm)
     return np.stack([mx + t * ax + across_mm * nx, my + t * ay + across_mm * ny,
                      np.full_like(t, WALL_TOP_Z_MM)], axis=1)
 
@@ -272,7 +309,8 @@ def _batch_scores(red: np.ndarray, cam: CameraModel, samples: np.ndarray,
 
 def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
                 near_m: float = 1.5, search_deg: float = 12.0,
-                starts: int = 8) -> tuple[CameraModel, dict]:
+                starts: int = 8, pos_limit_mm: float | None = None,
+                sample_step_mm: float = SAMPLE_STEP_MM) -> tuple[CameraModel, dict]:
     """近くの辺 (水平距離 ``near_m`` 以内) に赤さが乗るように姿勢を合わせる。
 
     目的関数 = (壁ありの辺の赤さの平均) − (壁なしの辺の赤さの平均)。
@@ -286,6 +324,14 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
     2. 上位 ``starts`` 個それぞれから 6 つ全部を Nelder–Mead で詰め、いちばん合うものを選ぶ
     3. ぼかしを弱めながら 6 つ全部 (各段で単体を作り直して 2 回)
 
+    ``pos_limit_mm`` を与えると、水平の位置 (x, y) は初期値から ±その値までしか動かさない。
+    **迷路を知らずに合わせるとき (:func:`blind_targets`) は必須**: 格子は 180 mm ごとに
+    同じ形なので、外周に重みを付けても、ちょうど 1 セルずれた位置に落ちることがある
+    (2026-12-12 の会場の 9 枚、ずらして 3 回ずつで 27 回中 5 回)。ロボットは自分の位置を
+    数 mm で知っているので、初期値の位置を信じてよい。
+
+    ``sample_step_mm`` は線に沿って赤さを拾う間隔 (粗くすると速い)。
+
     戻り値は (合わせた姿勢, 記録)。
     """
     near = [e for e in edges if edge_geometry(cam, e)["dist_m"] <= near_m]
@@ -294,13 +340,16 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
     if not pres:
         return cam, {"near_edges": len(near), "note": "近くに壁が無いので合わせない"}
     base = redness_map(bgr, spread_px=1)
-    n_per = len(edge_samples(pres[0]))
-    samples = np.concatenate([edge_samples(e) for e in pres + absn])
+    n_per = len(edge_samples(pres[0], step_mm=sample_step_mm))
+    samples = np.concatenate([edge_samples(e, step_mm=sample_step_mm) for e in pres + absn])
 
     n_p = len(pres)
 
     def objective_for(red):
         def f(d):
+            if pos_limit_mm is not None:
+                d = d.copy()
+                d[:2] = np.clip(d[:2], -pos_limit_mm, pos_limit_mm)
             med = _batch_scores(red, cam.with_offsets(d), samples, n_per)
             sp, sa = med[:n_p], med[n_p:]
             sp, sa = sp[~np.isnan(sp)], sa[~np.isnan(sa)]
@@ -346,6 +395,8 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
         red = cv2.GaussianBlur(base, (0, 0), sigma) if sigma > 0 else base
         for _ in range(2):
             d, _ = nelder_mead(objective_for(red), d, step)
+    if pos_limit_mm is not None:
+        d[:2] = np.clip(d[:2], -pos_limit_mm, pos_limit_mm)
     after = -objective_for(base)(d)
     return cam.with_offsets(d), {"near_edges": len(near), "offsets": [float(v) for v in d],
                                  "contrast_before": float(before), "contrast_after": float(after),
