@@ -461,3 +461,192 @@ def score_edges(bgr: np.ndarray, cam: CameraModel, edges: list[Edge]) -> list[di
         rows.append({"cell": e.cell, "dir": e.direction.name, "present": e.present,
                      "outer": e.outer, "score": s, **edge_geometry(cam, e)})
     return rows
+
+
+# -- 三値の判定 (#194) -------------------------------------------------------------
+PRESENT, ABSENT, UNKNOWN = "present", "absent", "unknown"
+
+
+@dataclass(frozen=True)
+class ReadConfig:
+    """辺ごとの三値の判定の設定 (#194)。**値は半分の解像度 (2304×1296、標準の Camera
+    Module 3) で決めたもの** — 赤さは画素の太さに、太さの条件は画像の大きさに依存する。
+
+    見落とした壁は衝突、余計な壁は回り道なので、「なし」にだけ強い証拠を求める:
+
+    - ``band_mm``: 中心線の左右 ±この幅で、いちばん赤い線を使う。会場の壁は手で組んで
+      あり、上面が格子から 20 mm ずれていた (傾いて立った壁、2026-12-12)。±1 px の線だけ
+      では近くの壁を「なし」と強く読んだ
+    - 壁あり = 赤さ ``present_min`` 以上
+    - 壁なし = 赤さ ``absent_max`` 未満**かつ**画面の上の壁の上面の太さが
+      ``absent_min_width_px`` 以上 (壁があればはっきり写るはずの辺だけ)
+    - それ以外と、画面の中心から半対角の ``max_radius`` 倍より外 (歪みを較正していない
+      ので位置がずれる) は不明
+    """
+
+    band_mm: float = 25.0
+    band_step_mm: float = 2.5
+    present_min: float = 8.0
+    absent_max: float = 3.0
+    #: 2 px では、会場の傾いた壁 (2,7)N を Wide で「なし」と読んだ (幅 2.1 px、±25 mm の
+    #: 帯でも赤さ 0)。3 px で会場 23 枚・家 11 枚とも両カメラで 0 本 (2026-12-15)
+    absent_min_width_px: float = 3.0
+    max_radius: float = 0.8
+    sample_step_mm: float = SAMPLE_STEP_MM
+    #: 姿勢の確かめ (:func:`check_known`): はっきり写る外周の辺の最少数と、「壁あり」と
+    #: 読めた割合の下限
+    outer_min_clear: int = 3
+    outer_min_present: float = 0.8
+
+
+def band_scores(red: np.ndarray, cam: CameraModel, edges: list,
+                band_mm: float, step_mm: float = 2.5,
+                sample_step_mm: float = SAMPLE_STEP_MM) -> np.ndarray:
+    """辺ごとに、中心線から ±``band_mm`` ずらした線の赤さ (中央値) の最大。画面の外は NaN。"""
+    if not edges:
+        return np.zeros(0)
+    n_per = len(edge_samples(edges[0], step_mm=sample_step_mm))
+    offs = np.arange(-band_mm, band_mm + 1e-9, step_mm) if band_mm > 0 else np.zeros(1)
+    cols = []
+    for a in offs:
+        samples = np.concatenate([edge_samples(e, a, sample_step_mm) for e in edges])
+        cols.append(_batch_scores(red, cam, samples, n_per))
+    stack = np.stack(cols, axis=1)
+    centre = stack[:, len(offs) // 2]
+    out = np.full(len(edges), np.nan)
+    ok = ~np.isnan(centre)                     # 中心線が画面に入っている辺だけ
+    if ok.any():
+        out[ok] = np.nanmax(stack[ok], axis=1)
+    return out
+
+
+def read_walls(bgr: np.ndarray, cam: CameraModel, size: int,
+               config: ReadConfig = ReadConfig(),
+               maybe_white: frozenset | set = frozenset()) -> list[dict]:
+    """1 枚の画像から、迷路の辺ごとに壁を三値 (``PRESENT`` / ``ABSENT`` / ``UNKNOWN``) で読む。
+
+    ``cam`` は合わせた後の姿勢 (:func:`refine_pose`)。画面に入らない辺は返さない。
+    外周の辺も返す (必ず壁なので、読みの確かめに使える)。
+
+    ``maybe_white`` は壁の上面が白・黄のことがあるセル (スタートとゴール、規則 2-1、#125)。
+    その壁は赤さが無くても ``ABSENT`` にしない (``UNKNOWN``) — 白い壁を「なし」と読めば
+    衝突する (2026-12-12 の会場で、スタートの外周の壁を赤さ 0 と読んだ)。
+    """
+    edges = maze_edges(Maze(size))
+    red = redness_map(bgr, spread_px=1)
+    scores = band_scores(red, cam, edges, config.band_mm, config.band_step_mm,
+                         config.sample_step_mm)
+    half_diag = math.hypot(cam.cx, cam.cy)
+    mids = np.array([[*e.midpoint(), WALL_TOP_Z_MM] for e in edges])
+    uv, _ = cam.project(mids)
+    rad = np.hypot(uv[:, 0] - cam.cx, uv[:, 1] - cam.cy) / half_diag
+    rows = []
+    white = {tuple(c) for c in maybe_white}
+    for e, s, r in zip(edges, scores, rad):
+        if np.isnan(s):
+            continue
+        geo = edge_geometry(cam, e)
+        nb = e.cell[0] + e.direction.delta[0], e.cell[1] + e.direction.delta[1]
+        is_white = e.cell in white or nb in white
+        if r > config.max_radius:
+            state = UNKNOWN
+        elif s >= config.present_min:
+            state = PRESENT
+        elif (s < config.absent_max and geo["width_px"] >= config.absent_min_width_px
+              and not is_white):
+            state = ABSENT
+        else:
+            state = UNKNOWN
+        rows.append({"cell": e.cell, "dir": e.direction.name, "outer": e.outer,
+                     "maybe_white": is_white, "state": state, "score": float(s), "radius": float(r), **geo})
+    return rows
+
+
+def check_known(rows: list[dict], config: ReadConfig = ReadConfig(),
+                known: dict | None = None) -> dict:
+    """もう分かっている壁の読みで、姿勢が合っているかを確かめる (#194)。
+
+    ``known`` は ``{((x, y), "N"): 壁があるか}``。省略すると外周 (必ず壁)。ロボットなら
+    下向きのカメラで読んだ自分の周りの壁も足せる — 迷路の対角を向いた画像では外周が
+    遠くて細く、外周だけでは確かめられない (会場の 23 枚中 2 枚)。
+
+    姿勢が外れると、壁の上面から外れた床で赤さを測り、はっきり写る辺を「壁なし」と
+    **強い証拠で**読んでしまう (家の予行 B、Wide・0.38 m・EV −2: 俯角 0.7〜3.5° の
+    外れで壁ありを「なし」と 28 本)。そのとき外周の壁も「なし」と読んでいた (6 本)。
+    姿勢の合った画像では、白い上面の壁を除けば、外周を「なし」と読んだことは無い。
+
+    **見抜けない外れ方**: ちょうど 1 セルずれると、外周の線が内側の壁のある線に重なって
+    「あり」と読める (会場の std_009 で 150 mm ずれていた)。位置は ``refine_pose`` の
+    ``pos_limit_mm`` で、ロボットが知っている位置に縛ることが前提。
+
+    ``ok`` が偽なら、その画像の読みは使わないこと (:func:`usable_readings`)。
+    """
+    if known is None:
+        known = {(tuple(r["cell"]), r["dir"]): True for r in rows if r["outer"]}
+    cand = [r for r in rows if (tuple(r["cell"]), r["dir"]) in known
+            and r["radius"] <= config.max_radius and not r.get("maybe_white", False)]
+    clear = [r for r in cand if r["width_px"] >= config.absent_min_width_px]
+    wrong = [r for r in cand if r["state"] != UNKNOWN
+             and (r["state"] == PRESENT) != known[(tuple(r["cell"]), r["dir"])]]
+    agree = sum(r["state"] != UNKNOWN
+                and (r["state"] == PRESENT) == known[(tuple(r["cell"]), r["dir"])] for r in clear)
+    frac = agree / len(clear) if clear else 0.0
+    if wrong:
+        reason = f"分かっている壁を {len(wrong)} 本読み違えた"
+    elif len(clear) < config.outer_min_clear:
+        reason = f"はっきり写る分かっている辺が {len(clear)} 本しかない (確かめられない)"
+    elif frac < config.outer_min_present:
+        reason = f"はっきり写る分かっている辺のうち合ったのは {agree}/{len(clear)}"
+    else:
+        reason = ""
+    return {"ok": not reason, "reason": reason, "wrong": len(wrong),
+            "clear": len(clear), "agree": agree}
+
+
+def usable_readings(rows: list[dict], config: ReadConfig = ReadConfig(),
+                    known: dict | None = None) -> list[dict]:
+    """:func:`check_known` を通らない画像の読みを、すべて ``UNKNOWN`` にして返す。"""
+    if check_known(rows, config, known)["ok"]:
+        return rows
+    return [{**r, "state": UNKNOWN} for r in rows]
+
+
+def merge_readings(readings: list[list[dict]]) -> dict[tuple[tuple[int, int], str], str]:
+    """複数の画像の読みを辺ごとに合わせる。1 枚でも ``PRESENT`` なら ``PRESENT``
+    (見落としは衝突)。``ABSENT`` は、``PRESENT`` と読んだ画像が無く、少なくとも 1 枚が
+    ``ABSENT`` と読んだときだけ。それ以外は ``UNKNOWN``。"""
+    out: dict[tuple[tuple[int, int], str], str] = {}
+    for rows in readings:
+        for r in rows:
+            key = (tuple(r["cell"]), r["dir"])
+            cur = out.get(key, UNKNOWN)
+            if r["state"] == PRESENT or cur == PRESENT:
+                out[key] = PRESENT
+            elif r["state"] == ABSENT or cur == ABSENT:
+                out[key] = ABSENT
+            else:
+                out[key] = UNKNOWN
+    return out
+
+
+def readings_to_maze(size: int, merged: dict[tuple[tuple[int, int], str], str]
+                     ) -> tuple[Maze, dict[tuple[int, int], set[Direction]]]:
+    """合わせた読みを ``Maze`` と確定した辺 (``solver.maze_file`` と同じ形) に直す。
+
+    ``Maze`` は三値を持たないので、不明の辺は ``Maze`` では壁なしになる — **使う側は
+    必ず確定した辺の集合を一緒に見ること** (docs/claude/search-and-planning.md)。
+    外周は ``Maze`` が最初から壁なので、確定した辺には入れない。
+    """
+    maze = Maze(size)
+    observed: dict[tuple[int, int], set[Direction]] = {}
+    for (cell, dname), state in merged.items():
+        if state == UNKNOWN:
+            continue
+        d = Direction[dname]
+        nb = maze.neighbor(*cell, d)
+        if not maze.in_bounds(*nb):
+            continue
+        maze.set_wall(*cell, d, state == PRESENT)
+        observed.setdefault(tuple(cell), set()).add(d)
+        observed.setdefault(tuple(nb), set()).add(d.opposite)
+    return maze, observed
