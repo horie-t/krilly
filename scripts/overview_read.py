@@ -44,16 +44,15 @@ from krilly.perception.overview import (
     CameraModel,
     Edge,
     ReadConfig,
-    blind_targets,
     check_known,
     edge_samples,
     maze_edges,
     merge_readings,
     read_walls,
     readings_to_maze,
-    refine_pose,
     usable_readings,
 )
+from krilly.perception.overview_worker import OverviewJob, OverviewWorker, read_overview
 from krilly.solver.maze import Direction, Maze
 from krilly.solver.maze_file import load_maze, save_maze
 from scripts.overview_report import load_shot
@@ -131,6 +130,15 @@ def draw_readings(img: np.ndarray, cam: CameraModel, rows: list[dict], truth: di
     return out
 
 
+def read_unrefined(job: OverviewJob) -> dict:
+    """姿勢を合わせずに (初期値のまま) 読む (``--no-refine``)。"""
+    t0 = time.time()
+    rows = read_walls(job.bgr, job.cam, job.size, job.config, maybe_white=job.white)
+    chk = check_known(rows, job.config, job.known)
+    return {"label": job.label, "rows": usable_readings(rows, job.config, job.known),
+            "raw": rows, "check": chk, "cam": job.cam, "read_s": time.time() - t0}
+
+
 def count(rows: list[dict], truth: dict) -> dict:
     c = {"ok": 0, "danger": 0, "detour": 0, "unknown": 0}
     for r in rows:
@@ -159,6 +167,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="3 つの角度を初期値から動かす上限 [°]")
     ap.add_argument("--step", type=float, default=12.0, help="線に沿って赤さを拾う間隔 [mm]")
     ap.add_argument("--no-refine", action="store_true", help="姿勢を合わせない (初期値のまま)")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="並べて読む枚数 (別のプロセス。Pi 5 で 3 枚なら 2〜3)")
     ap.add_argument("--out", default=None, help="合わせた迷路の書き出し先 (FILE と FILE.json)")
     ap.add_argument("--overlay-dir", default=None, help="読みを重ねた画像の書き出し先")
     args = ap.parse_args(argv)
@@ -171,22 +181,37 @@ def main(argv: list[str] | None = None) -> int:
     if args.overlay_dir:
         Path(args.overlay_dir).mkdir(parents=True, exist_ok=True)
 
-    readings = []
+    jobs, images = [], {}
     for shot in args.shots:
         img, cam, rec = load_shot(Path(shot), args.downscale)
-        t0 = time.time()
-        if not args.no_refine:
-            cam, _ = refine_pose(img, cam, blind_targets(args.size), near_m=1e9,
-                                 search_deg=args.search, starts=args.starts,
-                                 pos_limit_mm=args.pos_limit, sample_step_mm=args.step,
-                                 angle_limit_deg=args.angle_limit)
-        rows = read_walls(img, cam, args.size, config, maybe_white=white)
-        chk = check_known(rows, config, known)
-        used = usable_readings(rows, config, known)
-        readings.append(used)
-        dt = time.time() - t0
+        label = Path(shot).stem
+        images[label] = img
+        jobs.append(OverviewJob(label=label, bgr=img, cam=cam, size=args.size,
+                                white=frozenset(white), known=known, config=config,
+                                search_deg=args.search, starts=args.starts,
+                                pos_limit_mm=args.pos_limit, angle_limit_deg=args.angle_limit,
+                                sample_step_mm=args.step))
+
+    t_all = time.time()
+    if args.no_refine:
+        results = [read_unrefined(j) for j in jobs]
+    elif args.workers > 1:
+        # 走行と同じ仕組みで、別のプロセスに並べて読ませる
+        with OverviewWorker(workers=args.workers) as worker:
+            worker.warm_up()
+            for j in jobs:
+                worker.submit(j)
+            got = {r["label"]: r for r in worker.wait() if "label" in r}
+        results = [got[j.label] for j in jobs if j.label in got]
+    else:
+        results = [read_overview(j) for j in jobs]
+
+    readings = []
+    for res in results:
+        label, cam, rows, chk = res["label"], res["cam"], res["raw"], res["check"]
+        readings.append(res["rows"])
         n = {s: sum(r["state"] == s for r in rows) for s in (PRESENT, ABSENT, UNKNOWN)}
-        line = (f"{Path(shot).name}: {dt:.1f} s  あり {n[PRESENT]} / なし {n[ABSENT]} / "
+        line = (f"{label}: {res['read_s']:.1f} s  あり {n[PRESENT]} / なし {n[ABSENT]} / "
                 f"不明 {n[UNKNOWN]}  確かめ {'OK' if chk['ok'] else 'NG: ' + chk['reason']}"
                 f"  姿勢 ({cam.x_mm:.0f}, {cam.y_mm:.0f}, {cam.z_mm:.0f}) mm "
                 f"方位 {cam.azimuth_deg:.2f}° 俯角 {cam.pitch_deg:.2f}° 回転 {cam.roll_deg:.2f}°")
@@ -197,12 +222,13 @@ def main(argv: list[str] | None = None) -> int:
                 line += " (捨てたので使わない)"
         print(line, flush=True)
         if args.overlay_dir:
-            title = f"{Path(shot).stem}  check {'OK' if chk['ok'] else 'NG (discarded)'}"
+            title = f"{label}  check {'OK' if chk['ok'] else 'NG (discarded)'}"
             if truth:
                 c = count(rows, truth)
                 title += f"\ndanger {c['danger']}  detour {c['detour']}  unknown {c['unknown']}"
-            out = draw_readings(img, cam, rows, truth, config, title)
-            cv2.imwrite(str(Path(args.overlay_dir) / f"{Path(shot).stem}_read.jpg"), out)
+            out = draw_readings(images[label], cam, rows, truth, config, title)
+            cv2.imwrite(str(Path(args.overlay_dir) / f"{label}_read.jpg"), out)
+    print(f"{len(results)} 枚を {time.time() - t_all:.1f} s で読んだ (並べた数 {args.workers})")
 
     merged = merge_readings(readings)
     maze, observed = readings_to_maze(args.size, merged)
