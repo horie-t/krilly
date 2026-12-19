@@ -36,9 +36,9 @@ def camera(**kw) -> CameraModel:
     return CameraModel.nominal(**base)
 
 
-def render(maze, cam: CameraModel) -> np.ndarray:
+def render(maze, cam: CameraModel, size: tuple[int, int] = SIZE) -> np.ndarray:
     """壁の上面 (幅 12 mm、柱を含む) を赤で、床を暗い灰色で描く。"""
-    img = np.full((SIZE[1], SIZE[0], 3), 25, np.uint8)
+    img = np.full((size[1], size[0], 3), 25, np.uint8)
     polys = []
     for e in maze_edges(maze):
         if not e.present:
@@ -110,12 +110,7 @@ def test_overview_report_end_to_end(tmp_path, capsys):
     full = (4608, 2592)
     maze = random_maze(8, 7)
     cam = CameraModel.nominal("imx708", full, (-0.6, -0.6), 0.38, 45.0, 12.0)
-    global SIZE
-    old, SIZE = SIZE, full
-    try:
-        img = render(maze, cam)
-    finally:
-        SIZE = old
+    img = render(maze, cam, full)
     settings = {"height_m": 0.38, "pitch_deg": 12.4, "azimuth_deg": 44.5, "pos": (-0.6, -0.6),
                 "ev": 0.0, "lens_dioptre": 0.5, "floor": "black", "note": ""}
     save_shot(tmp_path / "s", 0, StillShot(bgr=img, metadata={}, model="imx708"), settings, 1)
@@ -292,9 +287,8 @@ def test_check_known_rejects_a_pose_that_misreads_the_outer_wall(scene):
     from krilly.perception.overview import ReadConfig
 
     maze, cam, img = scene
-    cfg = ReadConfig(outer_min_clear=2)          # 合成画像では太く写る外周が 2 本だけ
+    cfg = ReadConfig()
     rows = read_walls(img, cam, maze.size, cfg)
-    assert not check_known(rows)["ok"]           # 既定 (3 本) では確かめられない
     assert check_known(rows, cfg)["ok"]
     assert usable_readings(rows, cfg) == rows
     # 外周の 1 本を「なし」と読んだことにする
@@ -306,10 +300,12 @@ def test_check_known_rejects_a_pose_that_misreads_the_outer_wall(scene):
     assert all(r["state"] == UNKNOWN for r in usable_readings(bad, cfg))
 
 
-def test_check_known_needs_enough_clear_edges(scene):
+def test_check_known_needs_enough_known_walls(scene):
     maze, cam, img = scene
-    rows = [r for r in read_walls(img, cam, maze.size) if not r["outer"]]
-    assert not check_known(rows)["ok"]                  # 外周が写っていなければ確かめられない
+    rows = read_walls(img, cam, maze.size)
+    assert not check_known([r for r in rows if not r["outer"]])["ok"]   # 外周が写っていない
+    outer = [r for r in rows if r["outer"]]
+    assert not check_known(outer[:7])["ok"]                             # 7 本では足りない
 
 
 def test_maybe_white_cells_are_never_absent(scene):
@@ -320,3 +316,91 @@ def test_maybe_white_cells_are_never_absent(scene):
     rows_w = read_walls(img, cam, maze.size, maybe_white={cell})
     touched = [r for r in rows_w if r["maybe_white"]]
     assert touched and all(r["state"] != ABSENT for r in touched)
+
+
+def test_project_matches_opencv_inside_the_image():
+    """``CameraModel.project`` は cv2.projectPoints と同じ式 (速さのために numpy で、#194)。"""
+    rng = np.random.default_rng(3)
+    pts = np.c_[rng.uniform(-300, 2000, (2000, 2)), rng.uniform(0, 60, 2000)]
+    for dist in ((0.0,) * 5, (0.05, -0.1, 0.001, -0.002, 0.02)):
+        cam = CameraModel(fx=1500, fy=1500, cx=1152, cy=648, x_mm=-100, y_mm=-120, z_mm=400,
+                          azimuth_deg=40.0, pitch_deg=15.0, roll_deg=1.0, dist=dist)
+        uv, front = cam.project(pts)
+        rot = cam.rotation()
+        c = np.array([cam.x_mm, cam.y_mm, cam.z_mm])
+        rvec, _ = cv2.Rodrigues(rot)
+        ref, _ = cv2.projectPoints(pts, rvec, -rot @ c, cam.matrix(), np.array(dist))
+        ref = ref.reshape(-1, 2)
+        inside = front & (ref[:, 0] >= 0) & (ref[:, 0] < 2304) & (ref[:, 1] >= 0) & (ref[:, 1] < 1296)
+        assert inside.sum() > 200
+        assert np.abs(uv - ref)[inside].max() < 1e-6
+
+
+def test_refine_pose_ignores_red_outside_the_maze(scene):
+    """迷路の外に、格子 1 つ分ずれた赤い線 (隣の迷路のような物) があっても姿勢は合う
+    (迷路の外は切らない、#194)。"""
+    maze, truth_cam, img0 = scene
+    img = img0.copy()
+    # 東の外周の 1 セル外と 2 セル外に、南北に延びる赤い線
+    for k in (1, 2):
+        x = 7.5 * 180.0 + k * 180.0
+        pts = np.array([[x, y, WALL_TOP_Z_MM] for y in np.linspace(-90, 8 * 180 - 90, 60)])
+        uv, front = truth_cam.project(pts)
+        cv2.polylines(img, [np.round(uv[front]).astype(np.int32)], False, (40, 40, 200), 3)
+    start = truth_cam.with_offsets(np.array([12.0, -15.0, 8.0, 1.5, -1.2, 0.8]))
+    fitted, _ = refine_pose(img, start, blind_targets(maze.size), near_m=99.0, search_deg=3.0,
+                            starts=2, pos_limit_mm=40.0, sample_step_mm=12.0)
+    assert abs(fitted.pitch_deg - truth_cam.pitch_deg) < 0.15
+    assert abs(fitted.azimuth_deg - truth_cam.azimuth_deg) < 0.3
+    rows = read_walls(img, fitted, maze.size)
+    truth = {(e.cell, e.direction.name): e.present for e in maze_edges(maze)}
+    assert not [r for r in rows if truth[(tuple(r["cell"]), r["dir"])] and r["state"] == ABSENT]
+
+
+def test_overview_read_end_to_end(tmp_path, scene, capsys):
+    """``scripts.overview_read``: 撮影の JSON から、迷路を知らずに読んで迷路のファイルを書く。
+    合成画像では太く写る外周が 2 本だけなので、確かめには迷路の壁も使う (``--known``)。"""
+    import json
+
+    from scripts import overview_read
+    from krilly.solver.maze_file import load_maze
+
+    maze, truth_cam, _ = scene
+    full = (SIZE[0] * 2, SIZE[1] * 2)
+    cv2.imwrite(str(tmp_path / "shot.png"), render(maze, truth_cam.scaled(2.0), full))
+    (tmp_path / "shot.json").write_text(json.dumps({
+        "image": "shot.png", "model": "imx708", "height_m": 0.385, "pitch_deg": 13.0,
+        "azimuth_deg": 44.0, "pos": [-0.55, -0.62]}), encoding="utf-8")
+    truth_path = tmp_path / "truth.txt"
+    truth_path.write_text(maze.to_ascii() + "\n", encoding="utf-8")
+    out = tmp_path / "read" / "maze.txt"
+    rc = overview_read.main([str(tmp_path / "shot.json"), "--size", "8", "--starts", "2",
+                             "--truth", str(truth_path), "--known", str(truth_path),
+                             "--out", str(out),
+                             "--overlay-dir", str(tmp_path / "read")])
+    assert rc == 0
+    text = capsys.readouterr().out
+    assert "危ない 0" in text and "確かめ OK" in text
+    got, observed = load_maze(out)
+    assert sum(len(v) for v in observed.values()) > 40
+    for (x, y), dirs in observed.items():
+        for d in dirs:
+            assert got.has_wall(x, y, d) == maze.has_wall(x, y, d) or not maze.has_wall(x, y, d)
+    assert (tmp_path / "read" / "shot_read.jpg").exists()
+
+
+def test_check_known_rejects_when_thin_known_walls_do_not_read():
+    """太く写る外周は全部「あり」でも、細く写る外周の多くが読めなければ捨てる
+    (家の予行 B: 姿勢が外れたのに太い西側 8 本だけ合って、確かめを通った、#194)。"""
+    def row(i, width, state):
+        return {"cell": (0, i), "dir": "W", "outer": True, "radius": 0.4,
+                "width_px": width, "state": state}
+
+    thick = [row(i, 4.0, PRESENT) for i in range(8)]
+    thin_bad = [{**row(i, 1.3, UNKNOWN), "cell": (i, 0), "dir": "S"} for i in range(8)] + \
+        [{**row(i, 1.3, UNKNOWN), "cell": (i, 7), "dir": "N"} for i in range(8)]
+    chk = check_known(thick + thin_bad)
+    assert not chk["ok"] and chk["walls_present"] == 8 and chk["walls"] == 24
+    thin_ok = [{**r, "state": PRESENT} for r in thin_bad]
+    thin_ok[0]["state"] = UNKNOWN                           # 細いものが少し読めないのは構わない
+    assert check_known(thick + thin_ok)["ok"]
