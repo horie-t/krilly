@@ -1,9 +1,31 @@
 # 競技ルールと時間予算 (Rules & time budget)
 
-classic ルール (7 分 / 5 走行、3-4・3-5 など)、`RunManager` の時間見積もりと `time_margin`、時間定数 (セル・モーション単位のコスト)。
+規則の本文の URL、classic ルール (NTF の大会は 5 分 / 5 走行、3-4・3-5 など)、`RunManager` の時間見積もりと `time_margin`、時間定数 (セル・モーション単位のコスト)。
 
 > CLAUDE.md から移した知見ページ。索引は [README.md](README.md)。
 > 新しい知見はこのページ (または該当ページ) に追記し、CLAUDE.md には足さない。
+
+## 規則の本文 (2026-12-19 に確かめた)
+
+**規則で迷ったら、この本文を自分で読む** (人に聞かずに参照してよい、とオーナーの指示、2026-12-19)。
+
+- クラシックマウス競技規定 (NTF、2023.02.09 版、2022-06-01 改定): https://www.ntf.or.jp/?page_id=118
+- 同 (改定の差分あり、内容は同じ): https://www.ntf.or.jp/?page_id=531
+- 運営に関する注意事項 (NTF、2024.12.07 版): https://www.ntf.or.jp/?page_id=124
+- 旧ページ (2010 年版、文字化けして読めない): https://www.ntf.or.jp/mouse/kitei_classic.html
+- 評価基準 (未読): https://www.ntf.or.jp/?page_id=129
+
+確かめた要点 (条文は本文のとおり):
+
+- **持ち時間は 5 分が標準**: 規定 3-6 の本文は「7分間の持ち時間…5回までの走行」で、5 分は「特に必要と認められた競技会」の扱い。しかし運営に関する注意事項 (2024.12.07) の 5 は「クラシックマウス競技は、持ち時間5分/走行回数5回で競技を行います」。2026-11-15 の大会も 5 分だった。→ `speed_run --time-limit` の既定を 300 にした (2026-12-19)。`RunManager` とシミュレーションの既定は 420 のまま (比較の基準を変えないため)。
+- **2-3「迷路の始点は、四隅のいずれかにあり、時計回りに出発する」**: 上から見て時計回りに回るので、**迷路の中央は常に進む向きの右側**。スタートの隅で開口を向けば、迷路は必ず右に広がる。コードの前提 (スタート (0,0)・北向き・迷路は東) と、大会迷路 31 面の形はこれに合っている。俯瞰カメラは機体の前から右へ向けて付けてよい (overview-camera.md)。
+- **2-1 白・黄の上面は「始点の区画及び終点領域の区画」**: 赤・白・黄のどれか。今の扱いはスタート 1 区画とゴール 4 区画 (#125、俯瞰では `maybe_white`)。
+- **2-4 外周の壁はすべてある。終点の中央を除くすべての格子点に、少なくとも 1 本の壁が接している。注意9: 終点の 4 区画の中には壁も柱も無い**。俯瞰の確かめは外周しか使っていない。ゴールの内側の 4 辺 (なし) と、格子点の規則 (4 辺すべて「なし」なら読み違い) は、まだ使っていない (#233 / #196 の候補)。
+- **1-5 高さの制限は無い**。床への投影が常に 1 辺 25 cm の正方形に収まること。俯瞰カメラの台やマスト (#198) は、はみ出さなければよい。
+- **3-7 / 注意8: 計時は始点の区画と次の区画の境のセンサーから**。スタートの区画の中で撮影・回転しても記録には入らない (持ち時間は使う)。注意5: 走行時以外は始点の区画にしか置けない。
+- **3-2 迷路が公開された後に迷路の情報を入力してはならない。競技中にスイッチ操作等で迷路の情報を修正・部分的に消去できない**。機体が自分で撮って読むのは当たらない。
+- 3-8 照明の調節の申し出は受け付けない。運営 6(2): 観客のフラッシュ撮影は遠慮するよう案内する、カメラの赤外線は「ロボット自身の対策を期待」。俯瞰のカメラや壁より上から見るセンサーを禁じる条文は無い。
+- 運営 4: 競技中のバッテリー交換は一切禁止 (規定 1-2 の「同一仕様のバッテリーの交換は許されることがある」より厳しい)。
 
 - **The budget is 7 minutes, not 10** (NTF classic rule 3-6: 「マイクロマウスは7分間の持ち時間を有し、この間5回までの走行をすることができる」, with an explicit 5-minute variant for some contests). 10 minutes is the *other* event — マイクロマウス競技 (ex-half-size), 9 cm cells, up to 32×32. Everything else about this project matches classic (18 cm cells, 16×16, centre-2×2 goal), so read the classic rules, not the ones that come up first. Two more rules with teeth: **3-4 requires stopping ≥2 s in the start square before an automatic restart** (`RunManager.restart_dwell_s`, charged to the budget — not an optimisation target), and **3-5 makes a voluntary abort cost the entire map** (「それ以外の走行中止の申し出については、迷路に関する記憶をすべて消去することを条件に認める」) unless the fault is *obvious* to the chief judge. That last one is why a marginal safety abort is so expensive: a clean stop on a 0.09 red fraction may not read as 「あきらかに走行に異常」, and then the search is gone. By contrast rule 3-1 makes the record the *fastest single run* and the search run counts, so a speed run that runs out of time costs only the time.
 - **The safety margin was set to 1.5 on no evidence, and it sat on a cliff** (#87, `RunManager.time_margin`, now **1.2**). It gates only one decision — whether to *start* a run — and getting it wrong in the safe direction means **refusing a race the machine could have won**. Rule 3-1 makes the record the fastest single run, so a speed run that runs out of time costs only the time, and the earlier record stands: **refusing is the expensive error.** Sweeping margin against `actual_scale` (how much slower reality is than the estimate) over the contest mazes — `maze_sim --maze mazes/contest/*.txt --budget-sweep`, 30 of the 31 (one is excluded by the sanity check, #84) — counting mazes that get no speed run at all / total speed runs / sessions that overrun the 7 minutes:
