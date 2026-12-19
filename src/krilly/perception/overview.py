@@ -83,15 +83,22 @@ class CameraModel:
 
     def project(self, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """(N, 3) [mm] -> (N, 2) 画素と、カメラの前にあるか (N,)。"""
+        # cv2.projectPoints と同じ式を numpy で (#194: 呼び出しの手間が重く、姿勢合わせの
+        # 時間の 6 割を占めていた)。カメラの後ろの点も同じように割る (front で捨てること)
         rot = self.rotation()
         c = np.array([self.x_mm, self.y_mm, self.z_mm])
-        cam = (pts - c) @ rot.T
-        front = cam[:, 2] > 10.0
-        rvec, _ = cv2.Rodrigues(rot)
-        tvec = -rot @ c
-        uv, _ = cv2.projectPoints(pts.astype(np.float64), rvec, tvec, self.matrix(),
-                                  np.array(self.dist, dtype=np.float64))
-        return uv.reshape(-1, 2), front
+        cam = (np.asarray(pts, dtype=np.float64) - c) @ rot.T
+        z = cam[:, 2]
+        front = z > 10.0
+        z = np.where(z == 0.0, 1e-12, z)
+        x, y = cam[:, 0] / z, cam[:, 1] / z
+        k1, k2, p1, p2, k3 = (tuple(self.dist) + (0.0,) * 5)[:5]
+        if k1 or k2 or p1 or p2 or k3:
+            r2 = x * x + y * y
+            radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+            x, y = (x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x),
+                    y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y)
+        return np.stack([self.fx * x + self.cx, self.fy * y + self.cy], axis=1), front
 
     def with_offsets(self, d: np.ndarray) -> "CameraModel":
         """(dx, dy, dz [mm], d方位, d俯角, d回転 [°]) だけずらしたもの。"""
@@ -208,6 +215,12 @@ def redness_map(bgr: np.ndarray, spread_px: int = 1) -> np.ndarray:
 
 
 def _bilinear(img: np.ndarray, uv: np.ndarray) -> np.ndarray:
+    """画素の間を線形に補間して拾う。画面の外は端の値 (呼ぶ側で捨てること)。"""
+    if img.dtype == np.float32 and img.ndim == 2 and len(uv) and img.shape[0] > 1 and img.shape[1] > 1:
+        # 1 行に並べる ((N, 1) の縦長より 2.5 倍速い、Pi 5)
+        m = np.ascontiguousarray(uv, dtype=np.float32).reshape(1, -1, 2)
+        return cv2.remap(img, m, None, cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_REPLICATE).reshape(-1).astype(np.float64)
     h, w = img.shape[:2]
     u = np.clip(uv[:, 0], 0, w - 1.001)
     v = np.clip(uv[:, 1], 0, h - 1.001)
@@ -310,7 +323,8 @@ def _batch_scores(red: np.ndarray, cam: CameraModel, samples: np.ndarray,
 def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
                 near_m: float = 1.5, search_deg: float = 12.0,
                 starts: int = 8, pos_limit_mm: float | None = None,
-                sample_step_mm: float = SAMPLE_STEP_MM) -> tuple[CameraModel, dict]:
+                sample_step_mm: float = SAMPLE_STEP_MM,
+                angle_limit_deg: float | None = None) -> tuple[CameraModel, dict]:
     """近くの辺 (水平距離 ``near_m`` 以内) に赤さが乗るように姿勢を合わせる。
 
     目的関数 = (壁ありの辺の赤さの平均) − (壁なしの辺の赤さの平均)。
@@ -328,28 +342,53 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
     **迷路を知らずに合わせるとき (:func:`blind_targets`) は必須**: 格子は 180 mm ごとに
     同じ形なので、外周に重みを付けても、ちょうど 1 セルずれた位置に落ちることがある
     (2026-12-12 の会場の 9 枚、ずらして 3 回ずつで 27 回中 5 回)。ロボットは自分の位置を
-    数 mm で知っているので、初期値の位置を信じてよい。
+    数 mm で知っているので、初期値の位置を信じてよい。高さ (z) も同じ幅に縛る (縛らないと、
+    家の予行 B の Wide で高さが 1 m 外れた所まで流れた)。``angle_limit_deg`` を与えると、
+    3 つの角度も初期値から ±その値までに縛る。
 
     ``sample_step_mm`` は線に沿って赤さを拾う間隔 (粗くすると速い)。
 
+    **迷路の外の赤は切らない** (#194、2026-12-19): 初期値の姿勢で迷路の外を切ると、浅い
+    角度で床を見るので、俯角が 1° 違うだけで遠い側の境目が数十 cm 動き、本物の外周まで
+    切って方位が 0.37° ずれた (合成画像、切らなければ 0.07〜0.14°)。切らなくても、外周の
+    1〜2 セル外の赤い線では外れず (0.07〜0.09°)、会場・家の画像でも切る・切らないで
+    結果は変わらなかった。読み (:func:`read_walls`) は線の左右 ±``band_mm`` しか見ない
+    ので、外周の 25 mm より外は初めから使っていない。
+
     戻り値は (合わせた姿勢, 記録)。
     """
-    near = [e for e in edges if edge_geometry(cam, e)["dist_m"] <= near_m]
+    near = [e for e in edges
+            if math.hypot(e.midpoint()[0] - cam.x_mm, e.midpoint()[1] - cam.y_mm) <= near_m * 1000.0]
     pres = [e for e in near if e.present]
     absn = [e for e in near if not e.present]
     if not pres:
         return cam, {"near_edges": len(near), "note": "近くに壁が無いので合わせない"}
     base = redness_map(bgr, spread_px=1)
-    n_per = len(edge_samples(pres[0], step_mm=sample_step_mm))
-    samples = np.concatenate([edge_samples(e, step_mm=sample_step_mm) for e in pres + absn])
-
     n_p = len(pres)
 
-    def objective_for(red):
+    def clip(d):
+        d = d.copy()
+        if pos_limit_mm is not None:
+            d[:3] = np.clip(d[:3], -pos_limit_mm, pos_limit_mm)
+        if angle_limit_deg is not None:
+            d[3:] = np.clip(d[3:], -angle_limit_deg, angle_limit_deg)
+        return d
+
+    def sampled(step_mm):
+        n = len(edge_samples(pres[0], step_mm=step_mm))
+        return n, np.concatenate([edge_samples(e, step_mm=step_mm) for e in pres + absn])
+
+    fine = sampled(sample_step_mm)
+    # 強くぼかした段 (1・2) では拾う間隔を倍にする (#194: 評価の 6 割がこの段、ぼかしが
+    # 13 px あれば間隔を粗くしても目的関数はほとんど変わらない)
+    coarse = sampled(2.0 * sample_step_mm)
+
+    def objective_for(red, which=fine):
+        n_per, samples = which
+
         def f(d):
-            if pos_limit_mm is not None:
-                d = d.copy()
-                d[:2] = np.clip(d[:2], -pos_limit_mm, pos_limit_mm)
+            if pos_limit_mm is not None or angle_limit_deg is not None:
+                d = clip(d)
             med = _batch_scores(red, cam.with_offsets(d), samples, n_per)
             sp, sa = med[:n_p], med[n_p:]
             sp, sa = sp[~np.isnan(sp)], sa[~np.isnan(sa)]
@@ -365,7 +404,7 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
     # 1. 方位 × 俯角の総当たり。上位の何個かを残す (位置が数 cm ずれていると、1 位が
     #    偽の解のことがある — 2026-12-12 の会場の 16x16 で位置が 70 mm ずれていた)
     red = cv2.GaussianBlur(base, (0, 0), big)
-    f = objective_for(red)
+    f = objective_for(red, coarse)
     grid = np.arange(-search_deg, search_deg + 1e-9, 0.5)
     table = sorted((f(np.array([0, 0, 0, da, dp, 0.0])), float(da), float(dp))
                    for da in grid for dp in grid)
@@ -377,13 +416,14 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
             break
     # 2. 候補ごとに、ぼかしたまま 6 つを動かして詰め、いちばん合うものを選ぶ
     half_red = cv2.GaussianBlur(base, (0, 0), big / 2.0)
-    f_half = objective_for(half_red)
+    f_half = objective_for(half_red, coarse)
     trials = []
     for _, da, dp in seeds:
         d0 = np.array([0, 0, 0, da, dp, 0.0])
+        # 候補を比べるだけなので、詰め切らない (tol を 10 倍)。詰めるのは 3. で
         for fo, step in ((f, np.array([40, 40, 20, 1.0, 1.0, 1.0])),
                          (f_half, np.array([30, 30, 20, 0.7, 0.7, 0.7]))):
-            d0, v = nelder_mead(fo, d0, step)
+            d0, v = nelder_mead(fo, d0, step, tol=1e-3)
         trials.append((v, d0))
     best_v, d = min(trials, key=lambda t: t[0])
     best = next(((v, a, b) for (v, a, b), t in zip(seeds, trials) if t[1] is d), seeds[0])
@@ -395,8 +435,7 @@ def refine_pose(bgr: np.ndarray, cam: CameraModel, edges: list[Edge],
         red = cv2.GaussianBlur(base, (0, 0), sigma) if sigma > 0 else base
         for _ in range(2):
             d, _ = nelder_mead(objective_for(red), d, step)
-    if pos_limit_mm is not None:
-        d[:2] = np.clip(d[:2], -pos_limit_mm, pos_limit_mm)
+    d = clip(d)
     after = -objective_for(base)(d)
     return cam.with_offsets(d), {"near_edges": len(near), "offsets": [float(v) for v in d],
                                  "contrast_before": float(before), "contrast_after": float(after),
@@ -493,10 +532,16 @@ class ReadConfig:
     absent_min_width_px: float = 3.0
     max_radius: float = 0.8
     sample_step_mm: float = SAMPLE_STEP_MM
-    #: 姿勢の確かめ (:func:`check_known`): はっきり写る外周の辺の最少数と、「壁あり」と
-    #: 読めた割合の下限
-    outer_min_clear: int = 3
+    #: 姿勢の確かめ (:func:`check_known`): はっきり写る分かっている辺が「壁あり」と読めた
+    #: 割合の下限 (はっきり写る辺が無ければ問わない)
     outer_min_present: float = 0.8
+    #: 画面に入る分かっている壁の最少数 (これより少なければ確かめられないので捨てる)。
+    #: 太い辺だけで数えると、1 m の高さから撮った画像は外周がどれも 3 px より細く、全部
+    #: 読めていても捨てていた (会場の std_004)
+    known_min_walls: int = 8
+    #: 画面に入る (半径の内の) 分かっている壁**すべて** (細いものも) のうち、「壁あり」と
+    #: 読めた割合の下限。合った画像は 0.82 以上、外れた画像は 0.25〜0.73 (2026-12-19)
+    known_min_present: float = 0.8
 
 
 def band_scores(red: np.ndarray, cam: CameraModel, edges: list,
@@ -575,9 +620,14 @@ def check_known(rows: list[dict], config: ReadConfig = ReadConfig(),
     外れで壁ありを「なし」と 28 本)。そのとき外周の壁も「なし」と読んでいた (6 本)。
     姿勢の合った画像では、白い上面の壁を除けば、外周を「なし」と読んだことは無い。
 
-    **見抜けない外れ方**: ちょうど 1 セルずれると、外周の線が内側の壁のある線に重なって
-    「あり」と読める (会場の std_009 で 150 mm ずれていた)。位置は ``refine_pose`` の
-    ``pos_limit_mm`` で、ロボットが知っている位置に縛ることが前提。
+    **太い辺だけでは足りない**: 家の予行 B (Wide・0.38 m・EV −2) で、高さ +82 mm・俯角
+    +2.5°・回転 −2.5° 外れた姿勢が、太く写る外周 8 本 (西側だけ) を全部「あり」と読んで
+    確かめを通り、壁ありを「なし」と 9 本読んだ。そのとき細く写る南・北・東の外周は
+    赤さ 0〜3 で、見えている外周 32 本のうち「あり」は 8 本だった。そこで、画面に入る
+    分かっている壁 (細いものも) の ``known_min_present`` 以上が「あり」であることも求める。
+    ちょうど 1 セルずれた会場の std_009 (外周の線が内側の壁の線に重なる) も、外周の
+    0.72〜0.73 しか「あり」にならず、これで捨てる。位置を ``refine_pose`` の
+    ``pos_limit_mm`` でロボットが知っている位置に縛ることは、引き続き前提。
 
     ``ok`` が偽なら、その画像の読みは使わないこと (:func:`usable_readings`)。
     """
@@ -586,6 +636,9 @@ def check_known(rows: list[dict], config: ReadConfig = ReadConfig(),
     cand = [r for r in rows if (tuple(r["cell"]), r["dir"]) in known
             and r["radius"] <= config.max_radius and not r.get("maybe_white", False)]
     clear = [r for r in cand if r["width_px"] >= config.absent_min_width_px]
+    walls = [r for r in cand if known[(tuple(r["cell"]), r["dir"])]]
+    walls_present = sum(r["state"] == PRESENT for r in walls)
+    frac_all = walls_present / len(walls) if walls else 0.0
     wrong = [r for r in cand if r["state"] != UNKNOWN
              and (r["state"] == PRESENT) != known[(tuple(r["cell"]), r["dir"])]]
     agree = sum(r["state"] != UNKNOWN
@@ -593,14 +646,17 @@ def check_known(rows: list[dict], config: ReadConfig = ReadConfig(),
     frac = agree / len(clear) if clear else 0.0
     if wrong:
         reason = f"分かっている壁を {len(wrong)} 本読み違えた"
-    elif len(clear) < config.outer_min_clear:
-        reason = f"はっきり写る分かっている辺が {len(clear)} 本しかない (確かめられない)"
-    elif frac < config.outer_min_present:
+    elif len(walls) < config.known_min_walls:
+        reason = f"画面に入る分かっている壁が {len(walls)} 本しかない (確かめられない)"
+    elif clear and frac < config.outer_min_present:
         reason = f"はっきり写る分かっている辺のうち合ったのは {agree}/{len(clear)}"
+    elif frac_all < config.known_min_present:
+        reason = f"画面に入る分かっている壁のうち「あり」と読めたのは {walls_present}/{len(walls)}"
     else:
         reason = ""
     return {"ok": not reason, "reason": reason, "wrong": len(wrong),
-            "clear": len(clear), "agree": agree}
+            "clear": len(clear), "agree": agree,
+            "walls": len(walls), "walls_present": walls_present}
 
 
 def usable_readings(rows: list[dict], config: ReadConfig = ReadConfig(),
