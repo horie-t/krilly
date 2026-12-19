@@ -113,8 +113,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_tuning_args(p)
     p.add_argument("--dt", type=float, default=0.02, help="制御周期 [s]")
     p.add_argument("--pause", type=float, default=0.4, help="動作の前後で止まる秒数")
-    p.add_argument("--time-limit", type=float, default=420.0,
-                   help="持ち時間 [s] (既定 420 = クラシック規定の 7 分。大会により 5 分)")
+    p.add_argument("--time-limit", type=float, default=300.0,
+                   help="持ち時間 [s] (既定 300 = NTF の大会の 5 分。規定 3-6 の本文は 7 分 = 420)")
     p.add_argument("--max-runs", type=int, default=5, help="最大走行回数")
     p.add_argument("--time-margin", type=float, default=None, metavar="倍率",
                    help="走行を始めるかの判断に掛ける安全率 (既定 1.2、#87)。"

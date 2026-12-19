@@ -173,7 +173,7 @@ The measured findings, their numbers and the reasoning behind each design decisi
 
 | ページ | 内容 / いつ読むか |
 |---|---|
-| [rules-and-budget](docs/claude/rules-and-budget.md) | classic ルール (7 分 / 5 走行、3-4・3-5 など)、`RunManager` の時間見積もりと `time_margin`、時間定数 (セル・モーション単位のコスト)。 |
+| [rules-and-budget](docs/claude/rules-and-budget.md) | **規則の本文の URL** (迷ったら自分で読む)、classic ルール (NTF の大会は 5 分 / 5 走行、3-4・3-5 など)、`RunManager` の時間見積もりと `time_margin`、時間定数 (セル・モーション単位のコスト)。 |
 | [maze-sim](docs/claude/maze-sim.md) | 生成迷路と実迷路の難しさの差、ゴール/スタートの形のチェック、迷路の切り出し (excerpt) と blind run の指標。 |
 | [search-and-planning](docs/claude/search-and-planning.md) | 隣接セル読み取り (#89)、unknown の扱い、斜行せず横移動する方針 (#76)、経路チェック、壁を消さない規則。 |
 | [motion-and-corners](docs/claude/motion-and-corners.md) | 停止しないコーナー (#80)、チェイン数・脚長の上限、ランプ (accel/decel) と動作点の決め方、旋回のオーバーシュート (#73)、異常停止の裾 (#107)。 |
