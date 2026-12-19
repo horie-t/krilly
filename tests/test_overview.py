@@ -280,6 +280,7 @@ def test_readings_to_maze_carries_unknown_in_the_observed_set():
     assert Direction.E in observed[(1, 1)] and Direction.W in observed[(2, 1)]
     assert Direction.N not in observed.get((2, 2), set())      # 不明は確定しない
     assert Direction.S not in observed[(0, 0)]
+    assert maze.has_wall(0, 0, Direction.S) and maze.has_wall(3, 3, Direction.E)   # 外周は壁
 
 
 def test_check_known_rejects_a_pose_that_misreads_the_outer_wall(scene):

@@ -694,6 +694,7 @@ def readings_to_maze(size: int, merged: dict[tuple[tuple[int, int], str], str]
     外周は ``Maze`` が最初から壁なので、確定した辺には入れない。
     """
     maze = Maze(size)
+    maze.set_outer_walls()                 # ``Maze()`` は外周も壁なしで始まる
     observed: dict[tuple[int, int], set[Direction]] = {}
     for (cell, dname), state in merged.items():
         if state == UNKNOWN:

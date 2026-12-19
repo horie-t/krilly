@@ -161,6 +161,47 @@ class Explorer:
             seeded.append(d)
         return seeded
 
+    def observe_overview(self, merged: dict) -> dict[str, int]:
+        """俯瞰の画像の読み (#194、``perception.overview.merge_readings`` の結果) を足す。
+
+        ``merged`` は ``{((x, y), "N"): "present" | "absent" | "unknown"}``。走行と並べて
+        別のプロセスで読む (``perception.overview_worker``) ので、探索の途中で何度
+        呼んでもよい。安全弁は :meth:`observe` と同じ:
+
+        - ``unknown`` は何も書かない (確定にもしない — 確定にすると通過してよいセルに化ける)
+        - 外周は書かない
+        - ``sticky_walls`` なら、地図にある壁 (自分のカメラで見たものも) を「なし」で消さない
+          (:attr:`conflicts` に数える)。逆に、俯瞰で「なし」とした辺を後で自分のカメラが
+          「あり」と見たら、:meth:`observe` が壁を足す (見落としは衝突なので、近くで見た
+          「あり」が勝つ)
+
+        戻り値: 新しく確定した辺の数 ``new``、壁を書いた数 ``walls``、食い違い ``conflicts``。
+        """
+        counts = {"new": 0, "walls": 0, "conflicts": 0}
+        before = self.conflicts
+        for (cell, dname), state in merged.items():
+            if state not in ("present", "absent"):
+                continue
+            d = Direction[dname]
+            cell = tuple(cell)
+            if not self.maze.in_bounds(*cell):
+                continue
+            if d not in self.observed.get(cell, set()):
+                counts["new"] += 1
+            self._mark_observed(cell, d)
+            if not self.maze.in_bounds(*self.maze.neighbor(*cell, d)):
+                continue                      # 外周は既知なので触らない
+            present = state == "present"
+            if not present and self.maze.has_wall(*cell, d):
+                self.conflicts += 1
+                if self.sticky_walls:
+                    continue
+            if present and not self.maze.has_wall(*cell, d):
+                counts["walls"] += 1
+            self.maze.set_wall(*cell, d, present)
+        counts["conflicts"] = self.conflicts - before
+        return counts
+
     def _apply(self, cell: tuple[int, int],
                walls_body: dict[str, bool]) -> dict[Direction, bool]:
         """1 セル分の機体相対の壁観測を迷路へ反映する (部分的な観測も受け付ける)。"""

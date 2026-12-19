@@ -112,6 +112,8 @@ def simulate_session(
     max_unfixed_stops: int = 2,
     chain_legs: int = 2,
     times: dict[str, float] | None = None,
+    overview: list[tuple[float, dict]] | None = None,
+    start_delay_s: float = 0.0,
 ) -> SessionResult:
     """真の迷路 ``truth`` を相手に 7 分 5 走 (クラシック競技規定) のセッションを丸ごと回す。
 
@@ -134,6 +136,11 @@ def simulate_session(
 
     ``actual_scale`` は「実際は見積もりの何倍かかるか」。1.0 なら見積もりが定義上
     ぴったり当たるので、予算判断の余裕を試すには 1.2-1.5 を入れる。
+
+    ``overview`` は俯瞰の画像の読み (#194) の ``[(届く時刻 [s], merge_readings の結果)]``。
+    探索の停止ごとに、届いた分を :meth:`Explorer.observe_overview` で地図に足す
+    (走行と並べて別のプロセスで読むときの姿)。``start_delay_s`` はスタートで止まって
+    待つ時間 (読み終わるまで待つ場合の比較用。持ち時間に入る)。
 
     ``time_margin`` は :class:`RunManager` の安全率。走行を始めるかの判断だけに効く
     (小さくすると際どい走行にも出るようになる)。
@@ -164,12 +171,19 @@ def simulate_session(
 
     now = 0.0
     mgr.start_search(now)
-    started = now
+    now += start_delay_s
+    started = 0.0
     cells = 0
+    waiting = sorted(overview or [], key=lambda t: t[0])
+
+    def take_overview() -> None:
+        while waiting and waiting[0][0] <= now:
+            ex.observe_overview(waiting.pop(0)[1])
 
     # --- 探索ラン -----------------------------------------------------------
     stops = 0
     for _ in range(max_steps):
+        take_overview()
         ex.observe(sense(truth, ex.cell, ex.facing),
                    sense_neighbors(truth, ex.cell, ex.facing) if neighbor_sensing else None)
         try:
@@ -199,6 +213,7 @@ def simulate_session(
     # --- 復帰 → 最速 の繰り返し ---------------------------------------------
     cell, facing = ex.cell, ex.facing
     while result.reached_goal and mgr.phase not in (RunPhase.FINISHED,):
+        take_overview()                  # 探索の後に届いた読みも、最速の経路に効く
         home = mgr.goal_reached(now, cell, facing)
         if home is None:
             break
@@ -208,6 +223,7 @@ def simulate_session(
             RunPhase.RETURN_HOME, started, dt, sum(g.cells for g in home), len(home)))
         cell, facing = truth.start, facing_after(home, facing, holonomic)
 
+        take_overview()
         legs = mgr.home_reached(now, facing)
         if legs is None:
             break
